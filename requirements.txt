@@ -1,0 +1,12 @@
+google-genai>=1.0.0
+python-dotenv>=1.0.0
+PyQt6>=6.6.0
+psutil>=6.0.0
+sounddevice>=0.4.6
+numpy>=1.26.0
+pynput>=1.7.6
+pyttsx3>=2.90
+# Opsional untuk STT lokal offline:
+# faster-whisper>=1.0.0
+# Opsional untuk wake word lokal:
+# openwakeword>=0.6.0
