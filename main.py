@@ -174,16 +174,23 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 1
 
+        print("[mozza1] Menginisialisasi Gemini agent...", flush=True)
         agent = MozzaAgent(
             registry=registry,
             api_key=settings.gemini_api_key,
             model=settings.gemini_model,
         )
+        print(f"[mozza1] Model aktif: {agent.model}", flush=True)
         bridge = WorkerBridge(agent)
         widget = FloatingVoiceWidget(settings=settings, bridge=bridge)
         widget.show()
         widget.raise_()
         widget.activateWindow()
+        print(
+            f"[mozza1] Floating widget tampil di posisi ({widget.x()}, {widget.y()}). "
+            f"Hotkey: {settings.voice_hotkey}",
+            flush=True,
+        )
         return app.exec()
     except Exception:
         err_trace = traceback.format_exc()

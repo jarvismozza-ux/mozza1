@@ -5,8 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QPoint, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap
+from PyQt6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QAction, QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QRegion
 from PyQt6.QtWidgets import (
     QApplication,
     QDialog,
@@ -165,11 +165,14 @@ class FloatingVoiceWidget(QWidget):
         self.listener.start_hotkey_listener()
 
     def _setup_window_flags(self) -> None:
-        flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
+        flags = (
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
         if self.settings.widget_always_on_top:
             flags |= Qt.WindowType.WindowStaysOnTopHint
         self.setWindowFlags(flags)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setWindowTitle("mozza1")
 
     def _setup_ui(self) -> None:
@@ -313,7 +316,16 @@ class FloatingVoiceWidget(QWidget):
             f"border: 2px solid {spec.border_color}; border-radius: 18px; "
             "font-weight: 800; font-size: 14px;"
         )
+        self._apply_window_mask()
         self.update()
+
+    def _apply_window_mask(self) -> None:
+        if self._state == WidgetState.IDLE:
+            self.setMask(QRegion(self.rect(), QRegion.RegionType.Ellipse))
+        else:
+            path = QPainterPath()
+            path.addRoundedRect(QRectF(self.rect()), 18.0, 18.0)
+            self.setMask(QRegion(path.toFillPolygon().toPolygon()))
 
     def paintEvent(self, event: Any) -> None:
         del event
@@ -321,7 +333,6 @@ class FloatingVoiceWidget(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         spec = STATE_VISUALS[self._state]
         bg = QColor("#0b101b")
-        bg.setAlpha(max(80, min(255, int(255 * self.settings.widget_opacity))))
         painter.setBrush(bg)
         painter.setPen(QPen(QColor(spec.border_color), 2))
         radius = 28 if self._state == WidgetState.IDLE else 18
