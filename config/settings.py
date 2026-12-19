@@ -19,7 +19,7 @@ VOICE_SILENCE_TIMEOUT_SEC: float = 1.5
 ENABLE_TTS_FEEDBACK: bool = True
 ENABLE_WAKE_WORD: bool = True
 DEFAULT_WAKE_WORD: str = "mozza"
-DEFAULT_GEMINI_MODEL: str = "gemini-4-hydrogen"
+DEFAULT_GEMINI_MODEL: str = "gemini-3.8-flash"
 
 
 def _parse_bool(raw: str | None, default: bool) -> bool:

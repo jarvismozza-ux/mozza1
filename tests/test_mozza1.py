@@ -181,7 +181,7 @@ class TestMozza1CoreAndVoice(unittest.TestCase):
             turn = agent.run_turn("Halo cek")
             self.assertEqual(turn.reply, "Berhasil dijawab lewat model cadangan!")
             self.assertEqual(client.models.calls[0]["model"], "gemini-4-hydrogen")
-            self.assertEqual(client.models.calls[1]["model"], "gemini-3.8-flash")
+            self.assertEqual(client.models.calls[1]["model"], "gemini-3.5-flash-lite")
 
 
 class TestFloatingWidgetAndBridge(unittest.TestCase):

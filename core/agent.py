@@ -15,8 +15,8 @@ from google.genai import types
 
 from core.registry import ToolRegistry
 
-DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
-DEFAULT_FALLBACK_MODELS = ("gemini-3.8-flash", "gemini-3.5-flash-lite")
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+DEFAULT_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-4-hydrogen")
 MAX_TOOL_ROUNDS = 8
 
 SYSTEM_INSTRUCTION = """Kamu adalah mozza1, asisten kontrol PC pribadi yang cepat, santai, dan cerdas.
@@ -131,17 +131,25 @@ class MozzaAgent:
         self.history.clear()
         self.logger.info("SESSION_RESET")
 
-    def _build_config(self) -> types.GenerateContentConfig:
+    def _build_config(self, model_name: str | None = None) -> types.GenerateContentConfig:
+        target = (model_name or self.model).lower()
         mode_note = (
             "\n\nSTATUS: MODE DRY-RUN AKTIF. Tool sensitif hanya simulasi."
             if self.registry.config.dry_run
             else ""
         )
+        if "gemini-4" in target:
+            thinking_cfg = types.ThinkingConfig(thinking_level="low", include_thoughts=False)
+        else:
+            thinking_cfg = types.ThinkingConfig(thinking_budget=0, include_thoughts=False)
+
         return types.GenerateContentConfig(
             system_instruction=SYSTEM_INSTRUCTION + mode_note,
             tools=self.registry.get_gemini_tools(),
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+            thinking_config=thinking_cfg,
             temperature=0.2,
+            max_output_tokens=320,
         )
 
     def run_audio_turn(
@@ -222,17 +230,17 @@ class MozzaAgent:
 
     def _generate_with_fallback(
         self,
-        config: types.GenerateContentConfig,
         on_status: Callable[[str, str], None] | None = None,
     ) -> Any:
         models = self._candidate_models()
         last_exc: Exception | None = None
         for idx, candidate_model in enumerate(models):
+            cfg = self._build_config(candidate_model)
             try:
                 return self.client.models.generate_content(
                     model=candidate_model,
                     contents=self.history,
-                    config=config,
+                    config=cfg,
                 )
             except Exception as exc:
                 last_exc = exc
@@ -252,14 +260,13 @@ class MozzaAgent:
                     )
                     if on_status:
                         on_status("thinking", f"Server padat, beralih ke {next_model}...")
-                    time.sleep(0.4)
+                    time.sleep(0.25)
                     continue
-                # Jika model terakhir juga 503/429, coba 1x retry singkat
-                time.sleep(1.0)
+                time.sleep(0.8)
                 return self.client.models.generate_content(
                     model=candidate_model,
                     contents=self.history,
-                    config=config,
+                    config=cfg,
                 )
         if last_exc is not None:
             raise last_exc
@@ -275,13 +282,12 @@ class MozzaAgent:
         self.history.append(user_content)
         executed_calls: list[ToolCallRecord] = []
         turn_errors: list[dict[str, Any]] = []
-        config = self._build_config()
 
         for _ in range(MAX_TOOL_ROUNDS):
             if on_status:
                 on_status("thinking", "Gemini sedang berpikir...")
             try:
-                response = self._generate_with_fallback(config, on_status=on_status)
+                response = self._generate_with_fallback(on_status=on_status)
             except Exception as exc:
                 err_msg = f"Gagal menghubungi Gemini API ({self.model}): {exc}"
                 self.logger.error("GEMINI_API_ERROR | %s", err_msg)
