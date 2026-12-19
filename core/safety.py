@@ -56,12 +56,28 @@ def load_safety_config(
             if entry.strip()
         ]
     else:
-        allowed_folders = [
-            (Path.home() / "Downloads").resolve(),
-            (Path.home() / "Desktop").resolve(),
-            (Path.home() / "Documents").resolve(),
-            (project_root / "sandbox_demo").resolve(),
+        default_candidates = [
+            Path.home() / "Downloads",
+            Path.home() / "Desktop",
+            Path.home() / "Documents",
+            Path.home() / "Pictures",
+            Path.home() / "OneDrive" / "Desktop",
+            Path.home() / "OneDrive" / "Documents",
+            project_root / "sandbox_demo",
         ]
+        allowed_folders = []
+        seen_roots: set[Path] = set()
+        for candidate in default_candidates:
+            resolved = candidate.resolve()
+            if candidate in {
+                Path.home() / "Downloads",
+                Path.home() / "Desktop",
+                Path.home() / "Documents",
+                project_root / "sandbox_demo",
+            } or resolved.exists():
+                if resolved not in seen_roots:
+                    seen_roots.add(resolved)
+                    allowed_folders.append(resolved)
 
     raw_scripts_dir = os.getenv("ALLOWED_SCRIPTS_DIR", "").strip()
     if raw_scripts_dir:

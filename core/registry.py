@@ -12,6 +12,7 @@ from tools.file_organizer import (
     list_folder_contents_impl,
     organize_folder_impl,
     plan_organize_folder,
+    search_files_impl,
 )
 from tools.media_control import control_media_playback, play_track
 from tools.pc_control import (
@@ -97,6 +98,18 @@ class ToolRegistry:
                 config=config,
                 include_hidden=include_hidden,
             )
+
+        def search_files(query: str, folder_path: str = "") -> dict[str, Any]:
+            """Cari file berdasarkan nama atau kata kunci di folder PC (Downloads, Desktop, Documents, Pictures).
+
+            Args:
+                query: Kata kunci atau sebagian nama file yang dicari (contoh: '12rb', 'laporan', '.xlsx').
+                folder_path: Opsional nama folder spesifik ('Downloads', 'Desktop', 'Documents'), kosongkan untuk cari di semua folder PC yang diizinkan.
+
+            Returns:
+                Dictionary daftar file yang cocok beserta path lengkapnya.
+            """
+            return search_files_impl(query=query, config=config, folder_path=folder_path)
 
         def organize_folder_by_extension(
             folder_path: str,
@@ -243,6 +256,7 @@ class ToolRegistry:
 
         self.register_tool(get_system_status, sensitive=False, toast_label="Mengecek info sistem...")
         self.register_tool(list_folder_contents, sensitive=False, toast_label="Membaca isi folder...")
+        self.register_tool(search_files, sensitive=False, toast_label="Mencari file di PC...")
         self.register_tool(
             organize_folder_by_extension,
             sensitive=True,

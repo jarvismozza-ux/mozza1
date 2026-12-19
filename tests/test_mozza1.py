@@ -616,6 +616,26 @@ class TestGeminiSpeedAndQwenParity(unittest.TestCase):
             self.assertEqual(denied["status"], "error")
             self.assertEqual(denied["error_type"], "SecurityError")
 
+    def test_search_files_across_allowed_folders(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sub = root / "Belanja"
+            sub.mkdir()
+            target = sub / "Nota_12rb_Toko.xlsx"
+            target.write_text("dummy", encoding="utf-8")
+
+            cfg = SafetyConfig(
+                allowed_folders=[root],
+                allowed_scripts_dir=PROJECT_ROOT / "scripts",
+                dry_run=True,
+            )
+            reg = ToolRegistry(cfg)
+
+            res = reg.execute("search_files", {"query": "12rb", "folder_path": "pc"})
+            self.assertEqual(res["status"], "success")
+            self.assertEqual(res["match_count"], 1)
+            self.assertEqual(res["matches"][0]["name"], "Nota_12rb_Toko.xlsx")
+
 
 if __name__ == "__main__":
     unittest.main()

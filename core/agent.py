@@ -51,6 +51,7 @@ Panduan pemilihan tool:
 - Buka aplikasi desktop -> `open_app`
 - Tutup aplikasi desktop -> `close_app`
 - Buka file lokal (Word/Excel/PDF/gambar di folder allowlist) -> `open_file`
+- Cari file di PC berdasarkan nama/kata kunci -> `search_files`
 - Cari di web / buka URL -> `search_web` atau `open_url`
 - Cek CPU/RAM/disk -> `get_system_status`
 - Lihat isi folder -> `list_folder_contents`
@@ -72,6 +73,7 @@ Kamu WAJIB memanggil tool untuk setiap permintaan aksi atau informasi PC — jan
 Contoh:
 - "buka chrome" -> panggil `open_app(app_name="chrome")`
 - "tutup notepad" -> panggil `close_app(app_name="notepad")`
+- "cari file 12rb di pc ku" -> panggil `search_files(query="12rb")`
 - "buka laporan.xlsx" -> panggil `open_file(file_path="laporan.xlsx")`
 - "putar lagu Tulus" -> panggil `play_music_track(query="Tulus", platform_name="youtube")`
 - "cek ram" -> panggil `get_system_status()`"""
