@@ -656,6 +656,18 @@ class TestGeminiSpeedAndQwenParity(unittest.TestCase):
         speaker.speak("Halo Bos!")
         speaker.stop()
 
+    def test_play_track_resolves_youtube_watch_url(self) -> None:
+        from unittest.mock import patch
+
+        with (
+            patch("tools.media_control._resolve_youtube_watch_url", return_value="https://www.youtube.com/watch?v=dQw4w9WgXcQ&autoplay=1"),
+            patch("tools.media_control.webbrowser.open", return_value=True) as mock_open,
+        ):
+            res = play_track("Mahalini Sial", platform_name="youtube", dry_run=False)
+        self.assertEqual(res["status"], "success")
+        self.assertEqual(res["url"], "https://www.youtube.com/watch?v=dQw4w9WgXcQ&autoplay=1")
+        mock_open.assert_called_once_with("https://www.youtube.com/watch?v=dQw4w9WgXcQ&autoplay=1")
+
 
 if __name__ == "__main__":
     unittest.main()

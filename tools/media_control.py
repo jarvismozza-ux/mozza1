@@ -3,10 +3,38 @@
 from __future__ import annotations
 
 import platform
+import re
 import subprocess
 import urllib.parse
+import urllib.request
 import webbrowser
 from typing import Any
+
+_YT_VIDEO_ID_RE = re.compile(r'"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"')
+
+
+def _resolve_youtube_watch_url(search_url: str, timeout: float = 4.0) -> str | None:
+    """Mengambil videoId teratas dari hasil pencarian YouTube agar langsung memutar lagu."""
+    try:
+        req = urllib.request.Request(
+            search_url,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                ),
+                "Accept-Language": "id-ID,id;q=0.9,en;q=0.8",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            html = resp.read(512_000).decode("utf-8", errors="ignore")
+        match = _YT_VIDEO_ID_RE.search(html)
+        if match:
+            video_id = match.group(1)
+            return f"https://www.youtube.com/watch?v={video_id}&autoplay=1"
+    except Exception:
+        pass
+    return None
 
 
 def play_track(query: str, platform_name: str = "youtube", *, dry_run: bool = False) -> dict[str, Any]:
@@ -40,6 +68,11 @@ def play_track(query: str, platform_name: str = "youtube", *, dry_run: bool = Fa
             "url": url,
             "message": f"[DRY-RUN] Rencana memutar '{clean_query}' di {plat} ({url}).",
         }
+
+    if plat == "youtube":
+        direct_url = _resolve_youtube_watch_url(url)
+        if direct_url:
+            url = direct_url
 
     opened = webbrowser.open(url)
     return {
