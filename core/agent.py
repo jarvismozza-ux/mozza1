@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -15,6 +16,7 @@ from google.genai import types
 from core.registry import ToolRegistry
 
 DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+DEFAULT_FALLBACK_MODELS = ("gemini-3.8-flash", "gemini-3.5-flash-lite")
 MAX_TOOL_ROUNDS = 8
 
 SYSTEM_INSTRUCTION = """Kamu adalah mozza1, asisten kontrol PC pribadi yang cepat, santai, dan cerdas.
@@ -189,6 +191,80 @@ class MozzaAgent:
         )
         return self._run_content_loop(content, confirm_fn=confirm_fn, on_status=on_status)
 
+    @staticmethod
+    def _is_transient_capacity_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return any(
+            kw in msg
+            for kw in (
+                "503",
+                "unavailable",
+                "high demand",
+                "overloaded",
+                "429",
+                "resource_exhausted",
+                "rate limit",
+            )
+        )
+
+    def _candidate_models(self) -> list[str]:
+        raw_env = os.getenv("GEMINI_FALLBACK_MODELS", "").strip()
+        extras = (
+            [m.strip() for m in raw_env.split(",") if m.strip()]
+            if raw_env
+            else list(DEFAULT_FALLBACK_MODELS)
+        )
+        ordered: list[str] = []
+        for m in [self.model, *extras]:
+            if m and m not in ordered:
+                ordered.append(m)
+        return ordered
+
+    def _generate_with_fallback(
+        self,
+        config: types.GenerateContentConfig,
+        on_status: Callable[[str, str], None] | None = None,
+    ) -> Any:
+        models = self._candidate_models()
+        last_exc: Exception | None = None
+        for idx, candidate_model in enumerate(models):
+            try:
+                return self.client.models.generate_content(
+                    model=candidate_model,
+                    contents=self.history,
+                    config=config,
+                )
+            except Exception as exc:
+                last_exc = exc
+                if not self._is_transient_capacity_error(exc):
+                    raise
+                self.logger.warning(
+                    "GEMINI_API_BUSY | model=%s | error=%s",
+                    candidate_model,
+                    exc,
+                )
+                if idx + 1 < len(models):
+                    next_model = models[idx + 1]
+                    self.logger.info(
+                        "GEMINI_API_FALLBACK | from=%s | to=%s",
+                        candidate_model,
+                        next_model,
+                    )
+                    if on_status:
+                        on_status("thinking", f"Server padat, beralih ke {next_model}...")
+                    time.sleep(0.4)
+                    continue
+                # Jika model terakhir juga 503/429, coba 1x retry singkat
+                time.sleep(1.0)
+                return self.client.models.generate_content(
+                    model=candidate_model,
+                    contents=self.history,
+                    config=config,
+                )
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("Tidak ada model Gemini yang tersedia.")
+
     def _run_content_loop(
         self,
         user_content: types.Content,
@@ -205,17 +281,13 @@ class MozzaAgent:
             if on_status:
                 on_status("thinking", "Gemini sedang berpikir...")
             try:
-                response = self.client.models.generate_content(
-                    model=self.model,
-                    contents=self.history,
-                    config=config,
-                )
+                response = self._generate_with_fallback(config, on_status=on_status)
             except Exception as exc:
                 err_msg = f"Gagal menghubungi Gemini API ({self.model}): {exc}"
                 self.logger.error("GEMINI_API_ERROR | %s", err_msg)
                 turn_errors.append({"error_type": type(exc).__name__, "message": err_msg})
                 return AgentTurnResult(
-                    reply=f"Gagal menghubungi Gemini API ({self.model}): {exc}",
+                    reply=f"Server Gemini lagi padat/sibuk ({self.model}): {exc}",
                     tool_calls=executed_calls,
                     errors=turn_errors,
                 )

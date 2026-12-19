@@ -142,6 +142,37 @@ class TestMozza1CoreAndVoice(unittest.TestCase):
             self.assertEqual(res.tool_calls[0].result["status"], "dry_run")
             self.assertIn("USER_AUDIO_INPUT", log_file.read_text(encoding="utf-8"))
 
+    def test_503_unavailable_triggers_automatic_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = SafetyConfig(
+                allowed_folders=[Path(tmp)],
+                allowed_scripts_dir=PROJECT_ROOT / "scripts",
+                dry_run=True,
+            )
+            reg = ToolRegistry(cfg)
+            client = FakeClient(
+                [
+                    RuntimeError("503 UNAVAILABLE. high demand"),
+                    _text_response("Berhasil dijawab lewat model cadangan!"),
+                ]
+            )
+
+            # FakeModels raises Exception instances if placed in _responses
+            orig_gen = client.models.generate_content
+
+            def smart_gen(*, model: str, contents: list[object], config: object) -> object:
+                res = orig_gen(model=model, contents=contents, config=config)
+                if isinstance(res, Exception):
+                    raise res
+                return res
+
+            client.models.generate_content = smart_gen  # type: ignore[method-assign]
+            agent = MozzaAgent(reg, model="gemini-4-hydrogen", client=client, log_file=Path(tmp) / "a.log")
+            turn = agent.run_turn("Halo cek")
+            self.assertEqual(turn.reply, "Berhasil dijawab lewat model cadangan!")
+            self.assertEqual(client.models.calls[0]["model"], "gemini-4-hydrogen")
+            self.assertEqual(client.models.calls[1]["model"], "gemini-3.8-flash")
+
 
 class TestFloatingWidgetAndBridge(unittest.TestCase):
     def test_widget_states_sizes_and_non_blocking_confirmation(self) -> None:
