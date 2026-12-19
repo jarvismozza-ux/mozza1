@@ -636,6 +636,26 @@ class TestGeminiSpeedAndQwenParity(unittest.TestCase):
             self.assertEqual(res["match_count"], 1)
             self.assertEqual(res["matches"][0]["name"], "Nota_12rb_Toko.xlsx")
 
+    def test_tts_clean_speech_text_and_voice_setting(self) -> None:
+        from voice.feedback import TtsSpeaker, clean_speech_text
+
+        cleaned = clean_speech_text(
+            "[open_url] **Siap!** Buka https://example.com/path/panjang di C:\\Users\\Budi\\Downloads\\Nota.xlsx"
+        )
+        self.assertNotIn("[open_url]", cleaned)
+        self.assertNotIn("**", cleaned)
+        self.assertNotIn("https://", cleaned)
+        self.assertIn("tautan tersebut", cleaned)
+        self.assertIn("Nota.xlsx", cleaned)
+
+        settings = load_settings(dry_run=True)
+        self.assertEqual(settings.tts_voice, "id-ID-GadisNeural")
+
+        speaker = TtsSpeaker(enabled=False, voice="id-ID-ArdiNeural")
+        self.assertEqual(speaker.voice, "id-ID-ArdiNeural")
+        speaker.speak("Halo Bos!")
+        speaker.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

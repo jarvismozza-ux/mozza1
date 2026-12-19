@@ -91,7 +91,7 @@ def open_url_impl(url: str, *, dry_run: bool = False) -> dict[str, Any]:
         return {"status": "dry_run", "url": clean, "message": f"[DRY-RUN] Rencana membuka {clean}."}
 
     webbrowser.open(clean)
-    return {"status": "success", "url": clean, "message": f"Membuka {clean} di browser."}
+    return {"status": "success", "url": clean, "message": f"Sip, sudah kubuka di browser."}
 
 
 def search_web_impl(query: str, *, dry_run: bool = False) -> dict[str, Any]:
@@ -121,12 +121,12 @@ def open_app_impl(app_name: str, *, dry_run: bool = False) -> dict[str, Any]:
     sys_name = platform.system()
     if sys_name == "Windows":
         subprocess.Popen(["cmd", "/c", "start", "", target], shell=False)
-        return {"status": "success", "app": clean, "message": f"Membuka aplikasi {clean}."}
+        return {"status": "success", "app": clean, "message": f"Siap, {clean} sudah dibuka."}
 
     found = shutil.which(target)
     if found:
         subprocess.Popen([found], start_new_session=True)
-        return {"status": "success", "app": clean, "message": f"Membuka aplikasi {clean}."}
+        return {"status": "success", "app": clean, "message": f"Siap, {clean} sudah dibuka."}
     return {"status": "error", "message": f"Aplikasi '{clean}' tidak ditemukan di sistem."}
 
 

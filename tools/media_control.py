@@ -47,7 +47,7 @@ def play_track(query: str, platform_name: str = "youtube", *, dry_run: bool = Fa
         "query": clean_query,
         "platform": plat,
         "url": url,
-        "message": f"Memutar '{clean_query}' di {plat}.",
+        "message": f"Siap, memutar {clean_query} di {plat}.",
     }
 
 

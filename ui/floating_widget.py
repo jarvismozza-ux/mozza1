@@ -131,7 +131,7 @@ class FloatingVoiceWidget(QWidget):
         self.settings = settings
         self.bridge = bridge
         self.log_path = log_path or (Path(__file__).resolve().parent.parent / "logs" / "automation.log")
-        self.tts = TtsSpeaker(enabled=settings.enable_tts_feedback)
+        self.tts = TtsSpeaker(enabled=settings.enable_tts_feedback, voice=settings.tts_voice)
 
         self._state = WidgetState.IDLE
         self._toast_text = STATE_VISUALS[WidgetState.IDLE].label
