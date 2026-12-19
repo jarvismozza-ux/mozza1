@@ -170,7 +170,6 @@ class FloatingVoiceWidget(QWidget):
             flags |= Qt.WindowType.WindowStaysOnTopHint
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setWindowOpacity(self.settings.widget_opacity)
         self.setWindowTitle("mozza1")
 
     def _setup_ui(self) -> None:
@@ -322,7 +321,7 @@ class FloatingVoiceWidget(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         spec = STATE_VISUALS[self._state]
         bg = QColor("#0b101b")
-        bg.setAlpha(235)
+        bg.setAlpha(max(80, min(255, int(255 * self.settings.widget_opacity))))
         painter.setBrush(bg)
         painter.setPen(QPen(QColor(spec.border_color), 2))
         radius = 28 if self._state == WidgetState.IDLE else 18

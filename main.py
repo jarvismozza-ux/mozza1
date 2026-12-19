@@ -4,14 +4,35 @@ from __future__ import annotations
 
 import argparse
 import sys
+import traceback
 from pathlib import Path
 
-from dotenv import load_dotenv
 
-from config.settings import load_settings
-from core.agent import MozzaAgent
-from core.registry import ToolRegistry
-from core.safety import load_safety_config
+def _show_fatal_startup_error(title: str, message: str) -> None:
+    base_dir = Path(__file__).resolve().parent
+    log_dir = base_dir / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    (log_dir / "startup_error.log").write_text(message, encoding="utf-8")
+    print(message, file=sys.stderr)
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(0, message[-1000:], title, 0x10)
+        except Exception:
+            pass
+
+
+try:
+    from dotenv import load_dotenv
+
+    from config.settings import load_settings
+    from core.agent import MozzaAgent
+    from core.registry import ToolRegistry
+    from core.safety import load_safety_config
+except Exception:
+    _show_fatal_startup_error("mozza1 Import Error", traceback.format_exc())
+    raise SystemExit(1)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
