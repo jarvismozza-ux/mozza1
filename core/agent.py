@@ -15,25 +15,42 @@ from google.genai import types
 
 from core.ollama_brain import (
     build_ollama_tools_schema,
+    build_prompt_tools_guide,
+    extract_text_tool_calls,
     list_ollama_models,
     ollama_chat_request,
+    strip_think_tags,
 )
 from core.registry import ToolRegistry
+from voice.listener import transcribe_wav_bytes
 
-DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
-DEFAULT_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-4-hydrogen")
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen")
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "qwen2.5:7b"
 MAX_TOOL_ROUNDS = 8
+DIRECT_ACTION_TOOLS = frozenset(
+    {
+        "play_music_track",
+        "control_media",
+        "open_app",
+        "close_app",
+        "open_file",
+        "search_web",
+        "open_url",
+    }
+)
 
 SYSTEM_INSTRUCTION = """Kamu adalah mozza1, asisten kontrol PC pribadi yang cepat, santai, dan cerdas.
-Tugasmu adalah memahami perintah suara atau teks pengguna (Bahasa Indonesia sehari-hari maupun formal),
-lalu memanggil tool Python yang tepat menggunakan Function Calling.
+Kamu TERHUBUNG langsung ke PC pengguna melalui tool Python yang aktif.
+JANGAN pernah mengatakan bahwa kamu tidak bisa mengakses PC, membuka aplikasi, membuka file, atau membuka browser — selalu panggil tool yang tersedia!
 
 Panduan pemilihan tool:
 - Putar lagu/musik -> `play_music_track`
 - Volume/pause/skip lagu -> `control_media`
 - Buka aplikasi desktop -> `open_app`
+- Tutup aplikasi desktop -> `close_app`
+- Buka file lokal (Word/Excel/PDF/gambar di folder allowlist) -> `open_file`
 - Cari di web / buka URL -> `search_web` atau `open_url`
 - Cek CPU/RAM/disk -> `get_system_status`
 - Lihat isi folder -> `list_folder_contents`
@@ -48,6 +65,17 @@ Aturan:
 4. Jika terjadi error/timeout, rangkum penyebabnya dengan bahasa Indonesia sederhana dan ramah.
 5. Jawab ringkas 1-3 kalimat agar enak dibaca di toast widget maupun didengar lewat suara TTS."""
 
+OLLAMA_SYSTEM_ADDON = """
+
+ATURAN WAJIB UNTUK MODE LOKAL:
+Kamu WAJIB memanggil tool untuk setiap permintaan aksi atau informasi PC — jangan menjawab dengan alasan seperti "saya hanya AI teks" atau "tidak bisa membuka aplikasi/file".
+Contoh:
+- "buka chrome" -> panggil `open_app(app_name="chrome")`
+- "tutup notepad" -> panggil `close_app(app_name="notepad")`
+- "buka laporan.xlsx" -> panggil `open_file(file_path="laporan.xlsx")`
+- "putar lagu Tulus" -> panggil `play_music_track(query="Tulus", platform_name="youtube")`
+- "cek ram" -> panggil `get_system_status()`"""
+
 
 @dataclass(slots=True)
 class ToolCallRecord:
@@ -61,6 +89,7 @@ class AgentTurnResult:
     reply: str
     tool_calls: list[ToolCallRecord] = field(default_factory=list)
     errors: list[dict[str, Any]] = field(default_factory=list)
+    transcript: str | None = None
 
 
 def setup_logger(log_file: Path | None = None) -> logging.Logger:
@@ -122,6 +151,7 @@ class MozzaAgent:
         log_file: Path | None = None,
         client: Any | None = None,
         ollama_client: Callable[..., dict[str, Any]] | None = None,
+        stt_fn: Callable[[bytes], tuple[str | None, str | None]] | None = None,
     ) -> None:
         self.registry = registry
         self.brain_provider = "ollama" if brain_provider.strip().lower() in {"ollama", "qwen", "local"} else "gemini"
@@ -133,6 +163,7 @@ class MozzaAgent:
         self.history: list[types.Content] = []
         self.ollama_history: list[dict[str, Any]] = []
         self.ollama_client = ollama_client or ollama_chat_request
+        self.stt_fn = stt_fn
         self.client: Any | None = client
 
         if self.brain_provider == "gemini" and self.client is None:
@@ -160,6 +191,8 @@ class MozzaAgent:
     ) -> str:
         """Mengganti otak aktif secara langsung antara 'gemini' dan 'ollama' (Qwen)."""
         normalized = "ollama" if provider.strip().lower() in {"ollama", "qwen", "local"} else "gemini"
+        prev_provider = self.brain_provider
+        prev_gemini_model = self.gemini_model
         if api_key is not None and api_key.strip():
             self.api_key = api_key.strip()
         if normalized == "ollama":
@@ -171,6 +204,9 @@ class MozzaAgent:
                 self.gemini_model = model.strip()
             self._ensure_gemini_client()
             self.brain_provider = "gemini"
+        if self.brain_provider != prev_provider or self.gemini_model != prev_gemini_model:
+            # Hindari bentrok thought_signature Gemini 3 saat ganti provider atau model
+            self.history.clear()
         self.logger.info("BRAIN_SWITCH | provider=%s | model=%s", self.brain_provider, self.model)
         return self.model
 
@@ -179,6 +215,57 @@ class MozzaAgent:
         self.ollama_history.clear()
         self.logger.info("SESSION_RESET")
 
+    @staticmethod
+    def _build_direct_action_reply(executed_calls: list[ToolCallRecord]) -> str | None:
+        """Fast path 1-shot untuk aksi PC langsung yang sukses agar tidak memanggil LLM dua kali."""
+        if not executed_calls:
+            return None
+        if not all(
+            c.name in DIRECT_ACTION_TOOLS and c.result.get("status") == "success"
+            for c in executed_calls
+        ):
+            return None
+        messages = [str(c.result.get("message") or "").strip() for c in executed_calls]
+        cleaned = [m for m in messages if m]
+        return " ".join(cleaned) if cleaned else None
+
+    def _trim_gemini_history(self, max_entries: int = 12) -> None:
+        if len(self.history) <= max_entries:
+            return
+        sliced = self.history[-max_entries:]
+        start = 0
+        while start < len(sliced):
+            item = sliced[start]
+            parts = getattr(item, "parts", None) or []
+            has_fn_resp = any(getattr(p, "function_response", None) is not None for p in parts)
+            if getattr(item, "role", None) == "user" and not has_fn_resp:
+                break
+            start += 1
+        self.history = sliced[start:]
+
+    def _replace_audio_in_history(self, idx: int) -> None:
+        if not (0 <= idx < len(self.history)):
+            return
+        item = self.history[idx]
+        parts = getattr(item, "parts", None) or []
+        has_audio = any(
+            getattr(p, "inline_data", None) is not None
+            and str(getattr(p.inline_data, "mime_type", "") or "").startswith("audio/")
+            for p in parts
+        )
+        if has_audio:
+            self.history[idx] = types.Content(
+                role="user",
+                parts=[types.Part.from_text(text="[Perintah suara sebelumnya]")],
+            )
+
+    def _recent_ollama_messages(self, max_entries: int = 12) -> list[dict[str, Any]]:
+        sliced = self.ollama_history[-max_entries:]
+        start = 0
+        while start < len(sliced) and sliced[start].get("role") != "user":
+            start += 1
+        return list(sliced[start:])
+
     def _build_config(self, model_name: str | None = None) -> types.GenerateContentConfig:
         target = (model_name or self.gemini_model).lower()
         mode_note = (
@@ -186,19 +273,24 @@ class MozzaAgent:
             if self.registry.config.dry_run
             else ""
         )
-        if "gemini-4" in target:
+        is_modern_gemini = "gemini-3" in target or "gemini-4" in target
+        if "flash-lite" in target or "3.6-flash" in target or "3-flash" in target:
+            thinking_cfg = types.ThinkingConfig(thinking_level="minimal", include_thoughts=False)
+        elif is_modern_gemini:
             thinking_cfg = types.ThinkingConfig(thinking_level="low", include_thoughts=False)
         else:
             thinking_cfg = types.ThinkingConfig(thinking_budget=0, include_thoughts=False)
 
-        return types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION + mode_note,
-            tools=self.registry.get_gemini_tools(),
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-            thinking_config=thinking_cfg,
-            temperature=0.2,
-            max_output_tokens=320,
-        )
+        cfg_kwargs: dict[str, Any] = {
+            "system_instruction": SYSTEM_INSTRUCTION + mode_note,
+            "tools": self.registry.get_gemini_tools(),
+            "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True),
+            "thinking_config": thinking_cfg,
+            "max_output_tokens": 1024,
+        }
+        if not is_modern_gemini:
+            cfg_kwargs["temperature"] = 0.2
+        return types.GenerateContentConfig(**cfg_kwargs)
 
     def run_audio_turn(
         self,
@@ -208,17 +300,33 @@ class MozzaAgent:
         confirm_fn: Callable[[str, dict[str, Any]], bool] | None = None,
         on_status: Callable[[str, str], None] | None = None,
     ) -> AgentTurnResult:
-        """Mengirim audio suara langsung ke Gemini multimodal (atau beri info jika mode Qwen tanpa STT lokal)."""
+        """Mengirim audio suara langsung ke Gemini multimodal, atau STT -> tool calling pada mode Qwen."""
         if not audio_bytes:
             return AgentTurnResult(reply="Audio kosong, tidak ada suara yang tertangkap.")
 
         if self.brain_provider == "ollama":
-            return AgentTurnResult(
-                reply=(
-                    "Mode otak Qwen (Ollama) aktif: kirim perintah lewat ketik di chat, "
-                    "aktifkan VOICE_STT_MODE=faster_whisper untuk suara lokal, atau ganti otak ke Gemini untuk audio langsung."
+            if on_status:
+                on_status("thinking", "Mengubah suara jadi teks...")
+            if self.stt_fn is not None:
+                transcript, err = self.stt_fn(audio_bytes)
+            else:
+                transcript, err = transcribe_wav_bytes(
+                    audio_bytes,
+                    gemini_client=self.client if self.api_key else None,
+                    gemini_model=self.gemini_model,
                 )
-            )
+            if not transcript or not transcript.strip():
+                self.logger.warning("USER_AUDIO_STT_EMPTY | error=%s", err)
+                return AgentTurnResult(
+                    reply=err or "Suara tidak terdengar jelas, coba ulangi atau ketik di chat."
+                )
+            cleaned = transcript.strip()
+            self.logger.info("USER_AUDIO_TRANSCRIPT | text=%s", _safe_json(cleaned))
+            if on_status:
+                on_status("thinking", f"\"{cleaned[:45]}\"")
+            res = self.run_turn(cleaned, confirm_fn=confirm_fn, on_status=on_status)
+            res.transcript = cleaned
+            return res
 
         self.logger.info("USER_AUDIO_INPUT | bytes=%d | mime=%s", len(audio_bytes), mime_type)
         content = types.Content(
@@ -267,44 +375,64 @@ class MozzaAgent:
         confirm_fn: Callable[[str, dict[str, Any]], bool] | None = None,
         on_status: Callable[[str, str], None] | None = None,
     ) -> AgentTurnResult:
+        turn_start_idx = len(self.ollama_history)
         self.ollama_history.append({"role": "user", "content": user_text})
         executed_calls: list[ToolCallRecord] = []
         turn_errors: list[dict[str, Any]] = []
         tools_schema = build_ollama_tools_schema(self.registry.get_gemini_tools())
+        valid_tools = set(self.registry.tool_names())
+        prompt_tool_mode = False
 
         mode_note = (
             "\n\nSTATUS: MODE DRY-RUN AKTIF. Tool sensitif hanya simulasi."
             if self.registry.config.dry_run
             else ""
         )
-        sys_msg = {"role": "system", "content": SYSTEM_INSTRUCTION + mode_note}
+        base_sys_content = SYSTEM_INSTRUCTION + OLLAMA_SYSTEM_ADDON + mode_note
 
-        for _ in range(MAX_TOOL_ROUNDS):
+        for round_idx in range(MAX_TOOL_ROUNDS):
             if on_status:
                 on_status("thinking", f"Qwen ({self.ollama_model}) berpikir...")
-            messages = [sys_msg, *self.ollama_history[-12:]]
-            try:
-                resp = self.ollama_client(
-                    self.ollama_base_url,
-                    self.ollama_model,
-                    messages,
-                    tools=tools_schema,
+            resp: dict[str, Any] | None = None
+            for _attempt in range(3):
+                sys_content = (
+                    base_sys_content + "\n\n" + build_prompt_tools_guide(tools_schema)
+                    if prompt_tool_mode
+                    else base_sys_content
                 )
-            except Exception as exc:
-                # Fallback jika model 7b belum terpasang dan ada model lokal lain (misal qwen2.5:3b)
-                if "404" in str(exc) or "not found" in str(exc).lower():
-                    avail = list_ollama_models(self.ollama_base_url)
-                    fallback = next((m for m in avail if "qwen" in m.lower()), avail[0] if avail else "")
-                    if fallback and fallback != self.ollama_model:
-                        self.logger.info("OLLAMA_MODEL_FALLBACK | from=%s | to=%s", self.ollama_model, fallback)
-                        self.ollama_model = fallback
-                        resp = self.ollama_client(
-                            self.ollama_base_url,
-                            self.ollama_model,
-                            messages,
-                            tools=tools_schema,
+                messages = [{"role": "system", "content": sys_content}, *self._recent_ollama_messages()]
+                try:
+                    resp = self.ollama_client(
+                        self.ollama_base_url,
+                        self.ollama_model,
+                        messages,
+                        tools=None if prompt_tool_mode else tools_schema,
+                    )
+                    break
+                except Exception as exc:
+                    err_low = str(exc).lower()
+                    if (
+                        not prompt_tool_mode
+                        and (
+                            "does not support tools" in err_low
+                            or ("400" in err_low and "tool" in err_low)
                         )
-                    else:
+                    ):
+                        self.logger.info(
+                            "OLLAMA_TOOL_FALLBACK_PROMPT | model=%s | reason=%s",
+                            self.ollama_model,
+                            exc,
+                        )
+                        prompt_tool_mode = True
+                        continue
+                    # Fallback jika model 7b belum terpasang dan ada model lokal lain (misal qwen2.5:3b)
+                    if "404" in err_low or "not found" in err_low:
+                        avail = list_ollama_models(self.ollama_base_url)
+                        fallback = next((m for m in avail if "qwen" in m.lower()), avail[0] if avail else "")
+                        if fallback and fallback != self.ollama_model:
+                            self.logger.info("OLLAMA_MODEL_FALLBACK | from=%s | to=%s", self.ollama_model, fallback)
+                            self.ollama_model = fallback
+                            continue
                         err_msg = f"Gagal menghubungi Ollama ({self.ollama_model}): {exc}"
                         self.logger.error("OLLAMA_ERROR | %s", err_msg)
                         turn_errors.append({"error_type": type(exc).__name__, "message": err_msg})
@@ -313,7 +441,6 @@ class MozzaAgent:
                             tool_calls=executed_calls,
                             errors=turn_errors,
                         )
-                else:
                     err_msg = f"Gagal menghubungi Ollama ({self.ollama_model}): {exc}"
                     self.logger.error("OLLAMA_ERROR | %s", err_msg)
                     turn_errors.append({"error_type": type(exc).__name__, "message": err_msg})
@@ -323,21 +450,37 @@ class MozzaAgent:
                         errors=turn_errors,
                     )
 
+            if resp is None:
+                break
+
             msg = resp.get("message") or {}
-            tool_calls = msg.get("tool_calls") or []
-            self.ollama_history.append(
-                {
-                    "role": "assistant",
-                    "content": msg.get("content") or "",
-                    **({"tool_calls": tool_calls} if tool_calls else {}),
-                }
-            )
+            raw_content = strip_think_tags(str(msg.get("content") or ""))
+            tool_calls = list(msg.get("tool_calls") or [])
+            if not tool_calls and raw_content:
+                tool_calls = extract_text_tool_calls(raw_content, valid_tools)
+
+            if tool_calls and not prompt_tool_mode:
+                self.ollama_history.append(
+                    {
+                        "role": "assistant",
+                        "content": raw_content,
+                        "tool_calls": tool_calls,
+                    }
+                )
+            else:
+                self.ollama_history.append(
+                    {
+                        "role": "assistant",
+                        "content": raw_content,
+                    }
+                )
 
             if not tool_calls:
-                reply = str(msg.get("content") or "").strip() or "Selesai."
+                reply = raw_content or "Selesai."
                 self.logger.info("ASSISTANT_REPLY | %s", _safe_json(reply))
                 return AgentTurnResult(reply=reply, tool_calls=executed_calls, errors=turn_errors)
 
+            round_records: list[ToolCallRecord] = []
             for tc in tool_calls:
                 fn = tc.get("function") or {}
                 tool_name = str(fn.get("name") or "")
@@ -360,7 +503,9 @@ class MozzaAgent:
                     args=tool_args,
                     confirm_fn=confirm_fn,
                 )
-                executed_calls.append(ToolCallRecord(name=tool_name, args=tool_args, result=result))
+                rec = ToolCallRecord(name=tool_name, args=tool_args, result=result)
+                executed_calls.append(rec)
+                round_records.append(rec)
                 if result.get("status") in {"error", "timeout"}:
                     self.logger.error("TOOL_ERROR | name=%s | result=%s", tool_name, _safe_json(result))
                     turn_errors.append(result)
@@ -371,12 +516,35 @@ class MozzaAgent:
                         result.get("status"),
                         _safe_json(result),
                     )
-                self.ollama_history.append(
-                    {
-                        "role": "tool",
-                        "content": _safe_json(result),
-                    }
-                )
+                if prompt_tool_mode:
+                    self.ollama_history.append(
+                        {
+                            "role": "user",
+                            "content": f"[HASIL TOOL {tool_name}]: {_safe_json(result)}\nJawab pengguna secara ringkas berdasarkan hasil ini.",
+                        }
+                    )
+                else:
+                    self.ollama_history.append(
+                        {
+                            "role": "tool",
+                            "tool_name": tool_name,
+                            "content": _safe_json(result),
+                        }
+                    )
+
+            if round_idx == 0:
+                fast_reply = self._build_direct_action_reply(round_records)
+                if fast_reply is not None:
+                    self.ollama_history[turn_start_idx:] = [
+                        {"role": "user", "content": user_text},
+                        {"role": "assistant", "content": fast_reply},
+                    ]
+                    self.logger.info("ASSISTANT_REPLY_FAST | %s", _safe_json(fast_reply))
+                    return AgentTurnResult(
+                        reply=fast_reply,
+                        tool_calls=executed_calls,
+                        errors=turn_errors,
+                    )
 
         fallback_msg = f"Proses dihentikan setelah {MAX_TOOL_ROUNDS} putaran tool."
         return AgentTurnResult(reply=fallback_msg, tool_calls=executed_calls, errors=turn_errors)
@@ -461,13 +629,20 @@ class MozzaAgent:
         confirm_fn: Callable[[str, dict[str, Any]], bool] | None = None,
         on_status: Callable[[str, str], None] | None = None,
     ) -> AgentTurnResult:
+        turn_start_idx = len(self.history)
+        user_parts = getattr(user_content, "parts", None) or []
+        has_audio = any(
+            getattr(p, "inline_data", None) is not None
+            and str(getattr(p.inline_data, "mime_type", "") or "").startswith("audio/")
+            for p in user_parts
+        )
         self.history.append(user_content)
         executed_calls: list[ToolCallRecord] = []
         turn_errors: list[dict[str, Any]] = []
 
-        for _ in range(MAX_TOOL_ROUNDS):
+        for round_idx in range(MAX_TOOL_ROUNDS):
             if on_status:
-                on_status("thinking", "Gemini sedang berpikir...")
+                on_status("thinking", f"Gemini ({self.gemini_model}) berpikir...")
             try:
                 response = self._generate_with_fallback(on_status=on_status)
             except Exception as exc:
@@ -487,10 +662,14 @@ class MozzaAgent:
             function_calls = list(getattr(response, "function_calls", None) or [])
             if not function_calls:
                 reply = _extract_response_text(response) or "Selesai."
+                if has_audio:
+                    self._replace_audio_in_history(turn_start_idx)
+                self._trim_gemini_history()
                 self.logger.info("ASSISTANT_REPLY | %s", _safe_json(reply))
                 return AgentTurnResult(reply=reply, tool_calls=executed_calls, errors=turn_errors)
 
             response_parts: list[types.Part] = []
+            round_records: list[ToolCallRecord] = []
             for call in function_calls:
                 tool_name = str(getattr(call, "name", "") or "")
                 raw_args = getattr(call, "args", None)
@@ -508,7 +687,9 @@ class MozzaAgent:
                     args=tool_args,
                     confirm_fn=confirm_fn,
                 )
-                executed_calls.append(ToolCallRecord(name=tool_name, args=tool_args, result=result))
+                rec = ToolCallRecord(name=tool_name, args=tool_args, result=result)
+                executed_calls.append(rec)
+                round_records.append(rec)
 
                 status = result.get("status")
                 if status in {"error", "timeout"}:
@@ -527,8 +708,35 @@ class MozzaAgent:
                     part_kwargs["id"] = call_id
                 response_parts.append(types.Part.from_function_response(**part_kwargs))
 
+            if round_idx == 0:
+                fast_reply = self._build_direct_action_reply(round_records)
+                if fast_reply is not None:
+                    if has_audio:
+                        user_summary = "[Perintah suara]"
+                    else:
+                        texts = [
+                            str(getattr(p, "text", "") or "").strip()
+                            for p in user_parts
+                            if getattr(p, "text", None)
+                        ]
+                        user_summary = " ".join(t for t in texts if t) or "[Perintah pengguna]"
+                    self.history[turn_start_idx:] = [
+                        types.Content(role="user", parts=[types.Part.from_text(text=user_summary)]),
+                        types.Content(role="model", parts=[types.Part.from_text(text=fast_reply)]),
+                    ]
+                    self._trim_gemini_history()
+                    self.logger.info("ASSISTANT_REPLY_FAST | %s", _safe_json(fast_reply))
+                    return AgentTurnResult(
+                        reply=fast_reply,
+                        tool_calls=executed_calls,
+                        errors=turn_errors,
+                    )
+
             self.history.append(types.Content(role="user", parts=response_parts))
 
+        if has_audio:
+            self._replace_audio_in_history(turn_start_idx)
+        self._trim_gemini_history()
         fallback = f"Proses dihentikan setelah {MAX_TOOL_ROUNDS} putaran tool."
         self.logger.warning("MAX_TOOL_ROUNDS_REACHED | %s", fallback)
         return AgentTurnResult(reply=fallback, tool_calls=executed_calls, errors=turn_errors)

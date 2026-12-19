@@ -14,7 +14,14 @@ from tools.file_organizer import (
     plan_organize_folder,
 )
 from tools.media_control import control_media_playback, play_track
-from tools.pc_control import open_app_impl, open_url_impl, power_action_impl, search_web_impl
+from tools.pc_control import (
+    close_app_impl,
+    open_app_impl,
+    open_file_impl,
+    open_url_impl,
+    power_action_impl,
+    search_web_impl,
+)
 from tools.system_info import get_system_status_impl
 
 
@@ -167,7 +174,7 @@ class ToolRegistry:
             return control_media_playback(action=action, dry_run=config.dry_run)
 
         def open_app(app_name: str) -> dict[str, Any]:
-            """Buka aplikasi desktop lokal berdasarkan nama (misal chrome, notepad, calc, explorer, word, excel).
+            """Buka aplikasi desktop lokal berdasarkan nama (misal chrome, notepad, calc, explorer, word, excel, whatsapp, spotify).
 
             Args:
                 app_name: Nama aplikasi yang ingin dibuka.
@@ -176,6 +183,28 @@ class ToolRegistry:
                 Dictionary status pembukaan aplikasi.
             """
             return open_app_impl(app_name=app_name, dry_run=config.dry_run)
+
+        def close_app(app_name: str) -> dict[str, Any]:
+            """Tutup aplikasi desktop yang sedang berjalan berdasarkan nama (misal chrome, notepad, word, excel, spotify).
+
+            Args:
+                app_name: Nama aplikasi yang ingin ditutup.
+
+            Returns:
+                Dictionary status penutupan aplikasi.
+            """
+            return close_app_impl(app_name=app_name, dry_run=config.dry_run)
+
+        def open_file(file_path: str) -> dict[str, Any]:
+            """Buka file lokal (Word, Excel, PDF, gambar, dll) di dalam folder allowlist menggunakan aplikasi default.
+
+            Args:
+                file_path: Nama file (contoh: 'laporan.xlsx'), path shortcut (contoh: 'Downloads/tugas.docx'), atau path absolut dalam allowlist.
+
+            Returns:
+                Dictionary status pembukaan file.
+            """
+            return open_file_impl(file_path=file_path, config=config, dry_run=config.dry_run)
 
         def search_web(query: str) -> dict[str, Any]:
             """Cari informasi atau produk di Google melalui browser default.
@@ -241,6 +270,8 @@ class ToolRegistry:
         self.register_tool(play_music_track, sensitive=False, toast_label="Memutar lagu...")
         self.register_tool(control_media, sensitive=False, toast_label="Mengatur media/volume...")
         self.register_tool(open_app, sensitive=False, toast_label="Membuka aplikasi...")
+        self.register_tool(close_app, sensitive=False, toast_label="Menutup aplikasi...")
+        self.register_tool(open_file, sensitive=False, toast_label="Membuka file...")
         self.register_tool(search_web, sensitive=False, toast_label="Mencari di web...")
         self.register_tool(open_url, sensitive=False, toast_label="Membuka tautan...")
         self.register_tool(
@@ -256,6 +287,9 @@ class ToolRegistry:
 
     def get_gemini_tools(self) -> list[Callable[..., Any]]:
         return [entry.func for entry in self._tools.values()]
+
+    def tool_names(self) -> list[str]:
+        return list(self._tools.keys())
 
     def list_tools_summary(self) -> list[dict[str, Any]]:
         return [

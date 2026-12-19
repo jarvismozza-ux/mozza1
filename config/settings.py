@@ -19,7 +19,7 @@ VOICE_SILENCE_TIMEOUT_SEC: float = 1.5
 ENABLE_TTS_FEEDBACK: bool = True
 ENABLE_WAKE_WORD: bool = True
 DEFAULT_WAKE_WORD: str = "mozza"
-DEFAULT_GEMINI_MODEL: str = "gemini-3.8-flash"
+DEFAULT_GEMINI_MODEL: str = "gemini-3.5-flash-lite"
 DEFAULT_BRAIN_PROVIDER: str = "gemini"
 DEFAULT_OLLAMA_URL: str = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL: str = "qwen2.5:7b"
@@ -100,7 +100,7 @@ class MozzaSettings:
     widget_last_pos: tuple[int, int]
     voice_hotkey: str
     voice_silence_timeout_sec: float
-    voice_stt_mode: str  # "gemini_audio" | "faster_whisper"
+    voice_stt_mode: str  # "auto" | "gemini_audio" | "faster_whisper"
     enable_tts_feedback: bool
     enable_wake_word: bool
     wake_word: str
@@ -141,7 +141,7 @@ def load_settings(
         voice_silence_timeout_sec=_parse_float(
             os.getenv("VOICE_SILENCE_TIMEOUT_SEC"), VOICE_SILENCE_TIMEOUT_SEC, 0.5, 5.0
         ),
-        voice_stt_mode=os.getenv("VOICE_STT_MODE", "gemini_audio").strip() or "gemini_audio",
+        voice_stt_mode=os.getenv("VOICE_STT_MODE", "auto").strip() or "auto",
         enable_tts_feedback=_parse_bool(
             os.getenv("ENABLE_TTS_FEEDBACK"), ENABLE_TTS_FEEDBACK
         ),

@@ -28,6 +28,11 @@ try:
 except ImportError:  # pragma: no cover
     WhisperModel = None
 
+try:
+    import speech_recognition as sr  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    sr = None
+
 SAMPLE_RATE = 16000
 CHANNELS = 1
 BLOCK_SIZE = 1024
@@ -88,6 +93,94 @@ def matches_wake_word(text: str, wake_word: str = "mozza") -> bool:
     if clean_wake == "mozza":
         aliases.update({"mosa", "moza", "mozza1"})
     return any(alias in clean_text for alias in aliases)
+
+
+def transcribe_wav_bytes(
+    wav_bytes: bytes,
+    *,
+    stt_mode: str = "auto",
+    gemini_client: object | None = None,
+    gemini_model: str = "gemini-3.5-flash-lite",
+    whisper_transcriber: Callable[[bytes], str | None] | None = None,
+) -> tuple[str | None, str | None]:
+    """Mengubah audio WAV menjadi teks Bahasa Indonesia (whisper / SpeechRecognition / Gemini fallback)."""
+    if not wav_bytes:
+        return (None, "Audio kosong.")
+
+    last_error: str | None = None
+    tried_whisper = False
+
+    def _run_whisper() -> str | None:
+        nonlocal tried_whisper
+        tried_whisper = True
+        if whisper_transcriber is not None:
+            return whisper_transcriber(wav_bytes)
+        if WhisperModel is None:
+            return None
+        try:
+            model = WhisperModel("small", device="cpu", compute_type="int8")
+            segments, _ = model.transcribe(io.BytesIO(wav_bytes), language="id")
+            text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+            return text or None
+        except Exception:
+            return None
+
+    # 1) Jika user memilih faster_whisper secara eksplisit, prioritaskan lokal
+    if stt_mode == "faster_whisper" and (whisper_transcriber is not None or WhisperModel is not None):
+        text = _run_whisper()
+        if text:
+            return (text, None)
+
+    # 2) SpeechRecognition (Google Web Speech API gratis, cepat untuk id-ID)
+    if sr is not None:
+        try:
+            recognizer = sr.Recognizer()
+            with sr.AudioFile(io.BytesIO(wav_bytes)) as source:
+                audio_data = recognizer.record(source)
+            text = str(recognizer.recognize_google(audio_data, language="id-ID")).strip()
+            if text:
+                return (text, None)
+        except sr.UnknownValueError:
+            last_error = "Suara tidak terdengar jelas."
+        except Exception as exc:
+            last_error = f"STT SpeechRecognition gagal: {exc}"
+
+    # 3) Fallback faster-whisper lokal jika terpasang dan belum dicoba
+    if not tried_whisper and (whisper_transcriber is not None or WhisperModel is not None):
+        text = _run_whisper()
+        if text:
+            return (text, None)
+
+    # 4) Fallback transkripsi lewat Gemini bila client tersedia
+    if gemini_client is not None:
+        try:
+            from google.genai import types
+
+            resp = gemini_client.models.generate_content(  # type: ignore[attr-defined]
+                model=gemini_model,
+                contents=[
+                    types.Content(
+                        role="user",
+                        parts=[
+                            types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
+                            types.Part.from_text(
+                                text="Transkripsikan ucapan pada audio ini secara tepat dalam Bahasa Indonesia. Jawab hanya teks transkripsinya saja tanpa komentar."
+                            ),
+                        ],
+                    )
+                ],
+            )
+            text = str(getattr(resp, "text", "") or "").strip()
+            if text:
+                return (text, None)
+        except Exception as exc:
+            last_error = f"STT Gemini fallback gagal: {exc}"
+
+    return (
+        None,
+        last_error
+        or "Transkripsi suara gagal. Pastikan SpeechRecognition terpasang atau ketik perintah di chat.",
+    )
 
 
 class VoiceListener:

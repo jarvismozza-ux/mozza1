@@ -112,6 +112,12 @@ class FloatingVoiceWidget(QWidget):
     ACTIVE_SIZE = QSize(340, 74)
     CONFIRM_SIZE = QSize(370, 128)
     CHAT_SIZE = QSize(368, 450)
+    BRAIN_PRESETS: tuple[tuple[str, str, str, str], ...] = (
+        ("Gemini Cepat", "Gemini Cepat (3.5 Lite)", "gemini", "gemini-3.5-flash-lite"),
+        ("Gemini 3.8", "Gemini Pintar (3.8 Flash)", "gemini", "gemini-3.8-flash"),
+        ("Qwen 7B", "Qwen 7B Lokal (Ollama)", "ollama", "qwen2.5:7b"),
+        ("Qwen 3B", "Qwen 3B Lokal (Ollama)", "ollama", "qwen2.5:3b"),
+    )
 
     def __init__(
         self,
@@ -218,9 +224,8 @@ class FloatingVoiceWidget(QWidget):
 
         self.brain_combo = QComboBox()
         self.brain_combo.setToolTip("Pilih Otak AI (Gemini Cloud atau Qwen Lokal via Ollama)")
-        self.brain_combo.addItem("Gemini 3.8", ("gemini", "gemini-3.8-flash"))
-        self.brain_combo.addItem("Qwen 7B", ("ollama", "qwen2.5:7b"))
-        self.brain_combo.addItem("Qwen 3B", ("ollama", "qwen2.5:3b"))
+        for short_label, _long_label, provider, model_name in self._brain_presets_with_custom():
+            self.brain_combo.addItem(short_label, (provider, model_name))
         self.brain_combo.setStyleSheet(
             "QComboBox { background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; "
             "border-radius: 6px; padding: 2px 6px; font-size: 10px; font-weight: 600; }"
@@ -379,12 +384,8 @@ class FloatingVoiceWidget(QWidget):
 
         brain_menu = menu.addMenu("Otak AI")
         self._brain_actions: list[tuple[QAction, str, str]] = []
-        for label, provider, model_name in (
-            ("Gemini 3.8 Flash (Cloud)", "gemini", "gemini-3.8-flash"),
-            ("Qwen 7B Lokal (Ollama)", "ollama", "qwen2.5:7b"),
-            ("Qwen 3B Lokal (Ollama)", "ollama", "qwen2.5:3b"),
-        ):
-            act = QAction(label, self)
+        for _short_label, long_label, provider, model_name in self._brain_presets_with_custom():
+            act = QAction(long_label, self)
             act.setCheckable(True)
             act.triggered.connect(
                 lambda _checked=False, p=provider, m=model_name: self._switch_brain(p, m)
@@ -596,7 +597,7 @@ class FloatingVoiceWidget(QWidget):
         self.chat_input.clear()
         self._reset_timer.stop()
         self._append_chat("user", text)
-        self.set_visual_state(WidgetState.THINKING, "Gemini sedang berpikir...")
+        self.set_visual_state(WidgetState.THINKING, f"{self._active_brain_label()} sedang berpikir...")
         self.bridge.submit_text(text)
 
     def _on_wake_word_triggered(self) -> None:
@@ -635,7 +636,10 @@ class FloatingVoiceWidget(QWidget):
             self.bridge.submit_text(result.transcript)
         else:
             self._append_chat("user", f"[Perintah suara {result.duration_sec}s]")
-            self.set_visual_state(WidgetState.THINKING, "Mengirim suara ke Gemini...")
+            self.set_visual_state(
+                WidgetState.THINKING,
+                f"Memproses suara dengan {self._active_brain_label()}...",
+            )
             self.bridge.submit_audio(result.wav_bytes)
 
     def _on_audio_error(self, msg: str) -> None:
@@ -715,6 +719,22 @@ class FloatingVoiceWidget(QWidget):
         self.settings.enable_tts_feedback = checked
         self.tts.set_enabled(checked)
 
+    def _brain_presets_with_custom(self) -> list[tuple[str, str, str, str]]:
+        items = list(self.BRAIN_PRESETS)
+        known = {(p, m) for _s, _l, p, m in items}
+        custom_gemini = (self.settings.gemini_model or "").strip()
+        if custom_gemini and ("gemini", custom_gemini) not in known:
+            items.append((custom_gemini[:14], f"{custom_gemini} (Cloud)", "gemini", custom_gemini))
+            known.add(("gemini", custom_gemini))
+        custom_ollama = (self.settings.ollama_model or "").strip()
+        if custom_ollama and ("ollama", custom_ollama) not in known:
+            items.append((custom_ollama[:14], f"{custom_ollama} (Lokal)", "ollama", custom_ollama))
+        return items
+
+    def _active_brain_label(self) -> str:
+        provider = getattr(self.bridge.agent, "brain_provider", self.settings.brain_provider)
+        return "Qwen" if provider == "ollama" else "Gemini"
+
     def _sync_brain_combo_selection(self) -> None:
         if not hasattr(self, "brain_combo"):
             return
@@ -722,13 +742,17 @@ class FloatingVoiceWidget(QWidget):
         provider = getattr(agent, "brain_provider", self.settings.brain_provider)
         model = getattr(agent, "model", "")
         target_idx = 0
+        fallback_idx: int | None = None
         for idx in range(self.brain_combo.count()):
             p, m = self.brain_combo.itemData(idx)
-            if p == provider and (provider == "gemini" or m == model):
+            if p == provider and m == model:
                 target_idx = idx
+                fallback_idx = None
                 break
-            if p == provider:
-                target_idx = idx
+            if p == provider and fallback_idx is None:
+                fallback_idx = idx
+        if fallback_idx is not None:
+            target_idx = fallback_idx
         self.brain_combo.blockSignals(True)
         self.brain_combo.setCurrentIndex(target_idx)
         self.brain_combo.blockSignals(False)
@@ -739,9 +763,16 @@ class FloatingVoiceWidget(QWidget):
         agent = self.bridge.agent
         provider = getattr(agent, "brain_provider", self.settings.brain_provider)
         model = getattr(agent, "model", "")
+        has_exact = any(p == provider and m == model for _act, p, m in self._brain_actions)
+        matched_fallback = False
         for act, p, m in self._brain_actions:
-            checked = p == provider and (p == "gemini" or m == model)
-            act.setChecked(checked)
+            if has_exact:
+                act.setChecked(p == provider and m == model)
+            elif p == provider and not matched_fallback:
+                act.setChecked(True)
+                matched_fallback = True
+            else:
+                act.setChecked(False)
 
     def _on_brain_combo_changed(self, index: int) -> None:
         data = self.brain_combo.itemData(index)

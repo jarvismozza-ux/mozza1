@@ -383,5 +383,239 @@ class TestFloatingWidgetAndBridge(unittest.TestCase):
             widget.close()
 
 
+class TestGeminiSpeedAndQwenParity(unittest.TestCase):
+    def test_gemini_thinking_level_and_audio_history_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = SafetyConfig(
+                allowed_folders=[Path(tmp)],
+                allowed_scripts_dir=PROJECT_ROOT / "scripts",
+                dry_run=True,
+            )
+            reg = ToolRegistry(cfg)
+            client = FakeClient([_text_response("Oke siap!")])
+            agent = MozzaAgent(
+                reg,
+                model="gemini-3.5-flash-lite",
+                client=client,
+                log_file=Path(tmp) / "automation.log",
+            )
+            lite_cfg = agent._build_config("gemini-3.5-flash-lite")
+            self.assertEqual(lite_cfg.thinking_config.thinking_level, types.ThinkingLevel.MINIMAL)
+            self.assertIsNone(lite_cfg.thinking_config.thinking_budget)
+            self.assertIsNone(lite_cfg.temperature)
+
+            flash38_cfg = agent._build_config("gemini-3.8-flash")
+            self.assertEqual(flash38_cfg.thinking_config.thinking_level, types.ThinkingLevel.LOW)
+            self.assertIsNone(flash38_cfg.thinking_config.thinking_budget)
+            self.assertIsNone(flash38_cfg.temperature)
+
+            wav = pcm16_to_wav_bytes(np.zeros(800, dtype=np.int16))
+            agent.run_audio_turn(wav)
+            first_parts = agent.history[0].parts or []
+            self.assertFalse(any(getattr(p, "inline_data", None) is not None for p in first_parts))
+            self.assertIn("suara sebelumnya", str(first_parts[0].text).lower())
+
+    def test_direct_action_one_shot_fast_path(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = SafetyConfig(
+                allowed_folders=[Path(tmp)],
+                allowed_scripts_dir=PROJECT_ROOT / "scripts",
+                dry_run=False,
+            )
+            reg = ToolRegistry(cfg)
+
+            # Gemini: play_music_track sukses -> cukup 1 LLM call
+            g_client = FakeClient([_fc_response("play_music_track", {"query": "Nadin Amizah", "platform_name": "youtube"})])
+            g_agent = MozzaAgent(reg, client=g_client, log_file=Path(tmp) / "g.log")
+            with patch("tools.media_control.webbrowser.open", return_value=True):
+                g_res = g_agent.run_turn("Putar lagu Nadin Amizah")
+            self.assertEqual(len(g_client.models.calls), 1)
+            self.assertIn("Nadin Amizah", g_res.reply)
+
+            # Qwen: play_music_track sukses -> cukup 1 Ollama call
+            o_calls: list[int] = []
+
+            def fake_ollama(base_url: str, model: str, messages: list[dict[str, object]], tools: object = None) -> dict[str, object]:
+                o_calls.append(1)
+                if len(o_calls) == 1:
+                    return {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {"function": {"name": "play_music_track", "arguments": {"query": "Tulus", "platform_name": "youtube"}}}
+                            ],
+                        }
+                    }
+                return {"message": {"role": "assistant", "content": "Jangan dipanggil dua kali."}}
+
+            o_agent = MozzaAgent(
+                reg,
+                api_key="",
+                brain_provider="ollama",
+                ollama_client=fake_ollama,
+                log_file=Path(tmp) / "o.log",
+            )
+            with patch("tools.media_control.webbrowser.open", return_value=True):
+                o_res = o_agent.run_turn("Putar lagu Tulus")
+            self.assertEqual(len(o_calls), 1)
+            self.assertIn("Tulus", o_res.reply)
+
+            # Info tool (get_system_status) tetap memakai 2 putaran
+            g_info = FakeClient(
+                [
+                    _fc_response("get_system_status", {}),
+                    _text_response("CPU dan RAM aman."),
+                ]
+            )
+            g_info_agent = MozzaAgent(reg, client=g_info, log_file=Path(tmp) / "gi.log")
+            g_info_res = g_info_agent.run_turn("Cek RAM")
+            self.assertEqual(len(g_info.models.calls), 2)
+            self.assertEqual(g_info_res.reply, "CPU dan RAM aman.")
+
+    def test_qwen_voice_audio_turn_uses_stt_and_executes_tool(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = SafetyConfig(
+                allowed_folders=[Path(tmp)],
+                allowed_scripts_dir=PROJECT_ROOT / "scripts",
+                dry_run=True,
+            )
+            reg = ToolRegistry(cfg)
+            responses = iter(
+                [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{"function": {"name": "get_system_status", "arguments": {}}}],
+                        }
+                    },
+                    {"message": {"role": "assistant", "content": "RAM aman Bos!"}},
+                ]
+            )
+
+            agent = MozzaAgent(
+                reg,
+                api_key="",
+                brain_provider="ollama",
+                ollama_client=lambda *args, **kwargs: next(responses),
+                stt_fn=lambda _wav: ("cek ram sekarang", None),
+                log_file=Path(tmp) / "stt.log",
+            )
+            wav = pcm16_to_wav_bytes(np.zeros(800, dtype=np.int16))
+            res = agent.run_audio_turn(wav)
+            self.assertEqual(res.transcript, "cek ram sekarang")
+            self.assertEqual([c.name for c in res.tool_calls], ["get_system_status"])
+            self.assertEqual(res.reply, "RAM aman Bos!")
+
+    def test_qwen_text_tool_call_think_tags_and_400_fallback(self) -> None:
+        from core.ollama_brain import extract_text_tool_calls, strip_think_tags
+
+        self.assertEqual(strip_think_tags("<think>mikir panjang</think>\nHalo Bos!"), "Halo Bos!")
+        parsed = extract_text_tool_calls(
+            '<think>ok</think><tool_call>{"name": "open_app", "arguments": {"app_name": "chrome"}}</tool_call>',
+            {"open_app", "close_app"},
+        )
+        self.assertEqual(parsed, [{"function": {"name": "open_app", "arguments": {"app_name": "chrome"}}}])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = SafetyConfig(
+                allowed_folders=[Path(tmp)],
+                allowed_scripts_dir=PROJECT_ROOT / "scripts",
+                dry_run=True,
+            )
+            reg = ToolRegistry(cfg)
+            attempts: list[object] = []
+
+            def fallback_ollama(
+                base_url: str,
+                model: str,
+                messages: list[dict[str, object]],
+                tools: object = None,
+            ) -> dict[str, object]:
+                attempts.append(tools)
+                if len(attempts) == 1:
+                    raise RuntimeError("Ollama HTTP 400: model does not support tools")
+                if len(attempts) == 2:
+                    self.assertIsNone(tools)
+                    return {
+                        "message": {
+                            "role": "assistant",
+                            "content": '<think>panggil tool</think><tool_call>{"name": "close_app", "arguments": {"app_name": "notepad"}}</tool_call>',
+                        }
+                    }
+                return {"message": {"role": "assistant", "content": "<think>selesai</think>Simulasi tutup notepad selesai."}}
+
+            agent = MozzaAgent(
+                reg,
+                api_key="",
+                brain_provider="ollama",
+                ollama_client=fallback_ollama,
+                log_file=Path(tmp) / "fb.log",
+            )
+            res = agent.run_turn("Tutup notepad")
+            self.assertEqual(len(attempts), 3)
+            self.assertEqual([c.name for c in res.tool_calls], ["close_app"])
+            self.assertEqual(res.reply, "Simulasi tutup notepad selesai.")
+            self.assertNotIn("<think>", res.reply)
+
+    def test_ollama_schema_includes_arg_descriptions_and_enums(self) -> None:
+        from core.ollama_brain import build_ollama_tools_schema
+
+        cfg = SafetyConfig(
+            allowed_folders=[PROJECT_ROOT],
+            allowed_scripts_dir=PROJECT_ROOT / "scripts",
+            dry_run=True,
+        )
+        reg = ToolRegistry(cfg)
+        schemas = build_ollama_tools_schema(reg.get_gemini_tools())
+        by_name = {s["function"]["name"]: s["function"] for s in schemas}
+
+        self.assertIn("control_media", by_name)
+        cm_action = by_name["control_media"]["parameters"]["properties"]["action"]
+        self.assertIn("enum", cm_action)
+        self.assertIn("volume_up", cm_action["enum"])
+        self.assertNotEqual(cm_action["description"], "action")
+
+        self.assertIn("open_file", by_name)
+        self.assertIn("close_app", by_name)
+        of_path = by_name["open_file"]["parameters"]["properties"]["file_path"]
+        self.assertNotEqual(of_path["description"], "file_path")
+
+    def test_close_app_and_open_file_tools(self) -> None:
+        from tools.pc_control import close_app_impl
+
+        blocked = close_app_impl("explorer.exe", dry_run=True)
+        self.assertEqual(blocked["status"], "error")
+        self.assertIn("keamanan", blocked["message"].lower())
+
+        closed = close_app_impl("chrome", dry_run=True)
+        self.assertEqual(closed["status"], "dry_run")
+        self.assertEqual(closed["process"], "chrome.exe")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sample = root / "Laporan_Q4.xlsx"
+            sample.write_text("dummy", encoding="utf-8")
+            cfg = SafetyConfig(
+                allowed_folders=[root],
+                allowed_scripts_dir=PROJECT_ROOT / "scripts",
+                dry_run=True,
+            )
+            reg = ToolRegistry(cfg)
+
+            # Plain filename resolution inside allowlist (case-insensitive)
+            ok = reg.execute("open_file", {"file_path": "laporan_q4.xlsx"})
+            self.assertEqual(ok["status"], "dry_run")
+            self.assertEqual(Path(ok["path"]).resolve(), sample.resolve())
+
+            # Outside allowlist rejected with SecurityError
+            denied = reg.execute("open_file", {"file_path": "/etc/passwd"})
+            self.assertEqual(denied["status"], "error")
+            self.assertEqual(denied["error_type"], "SecurityError")
+
+
 if __name__ == "__main__":
     unittest.main()

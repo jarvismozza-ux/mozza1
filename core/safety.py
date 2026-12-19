@@ -126,6 +126,80 @@ def validate_folder_path(folder_path: str, config: SafetyConfig) -> Path:
     return resolved
 
 
+def validate_file_path(file_path: str, config: SafetyConfig) -> Path:
+    """Memvalidasi dan mencari file di dalam folder allowlist agar aman dibuka."""
+    cleaned = file_path.strip()
+    if not cleaned:
+        raise ValueError("Path atau nama file tidak boleh kosong.")
+    if "\x00" in cleaned:
+        raise SecurityError("Path file mengandung karakter tidak valid.")
+
+    allowed_roots = [root.resolve(strict=False) for root in config.allowed_folders]
+    normalized_sep = cleaned.replace("\\", "/")
+    candidate: Path | None = None
+
+    if "/" in normalized_sep:
+        first, rest = normalized_sep.split("/", 1)
+        shortcut = FOLDER_SHORTCUTS.get(first.lower())
+        if shortcut is not None:
+            candidate = shortcut / rest
+        else:
+            candidate = Path(cleaned).expanduser()
+    else:
+        target_lower = cleaned.lower()
+        exact_matches: list[Path] = []
+        stem_matches: list[Path] = []
+        for root in allowed_roots:
+            if not root.exists() or not root.is_dir():
+                continue
+            try:
+                children = list(root.iterdir())
+            except OSError:
+                continue
+            for entry in children:
+                if entry.is_file():
+                    if entry.name.lower() == target_lower:
+                        exact_matches.append(entry)
+                    elif entry.stem.lower() == target_lower:
+                        stem_matches.append(entry)
+                elif entry.is_dir():
+                    try:
+                        sub_children = list(entry.iterdir())
+                    except OSError:
+                        continue
+                    for sub in sub_children:
+                        if sub.is_file():
+                            if sub.name.lower() == target_lower:
+                                exact_matches.append(sub)
+                            elif sub.stem.lower() == target_lower:
+                                stem_matches.append(sub)
+        if exact_matches:
+            candidate = exact_matches[0]
+        elif len(stem_matches) == 1:
+            candidate = stem_matches[0]
+        elif len(stem_matches) > 1:
+            names = ", ".join(p.name for p in stem_matches[:5])
+            raise ValueError(
+                f"Ditemukan beberapa file dengan nama '{cleaned}': {names}. Sebutkan nama lengkap beserta ekstensinya."
+            )
+        else:
+            candidate = Path(cleaned).expanduser()
+
+    resolved = candidate.resolve(strict=False)
+    if not any(_is_within_root(resolved, root) for root in allowed_roots):
+        allowed_str = ", ".join(str(r) for r in allowed_roots)
+        raise SecurityError(
+            f"Akses ditolak: file '{resolved}' berada di luar allowlist. "
+            f"Folder yang diizinkan: {allowed_str}"
+        )
+
+    if not resolved.exists():
+        raise FileNotFoundError(f"File tidak ditemukan: '{cleaned}'")
+    if not resolved.is_file():
+        raise ValueError(f"Path bukan sebuah file: '{resolved}'")
+    return resolved
+
+
 def validate_script_path(script_name: str, config: SafetyConfig) -> Path:
     """Memvalidasi skrip Python agar hanya bisa dijalankan dari folder allowlist."""
     cleaned = script_name.strip()
