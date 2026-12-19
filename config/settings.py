@@ -17,7 +17,6 @@ WIDGET_LAST_POS: tuple[int, int] = (40, 40)
 VOICE_HOTKEY: str = "ctrl+space"
 VOICE_SILENCE_TIMEOUT_SEC: float = 1.5
 ENABLE_TTS_FEEDBACK: bool = True
-DEFAULT_TTS_VOICE: str = "id-ID-GadisNeural"
 ENABLE_WAKE_WORD: bool = True
 DEFAULT_WAKE_WORD: str = "mozza"
 DEFAULT_GEMINI_MODEL: str = "gemini-3.5-flash-lite"
@@ -105,7 +104,6 @@ class MozzaSettings:
     enable_tts_feedback: bool
     enable_wake_word: bool
     wake_word: str
-    tts_voice: str = DEFAULT_TTS_VOICE
     dry_run: bool = False
 
 
@@ -149,6 +147,5 @@ def load_settings(
         ),
         enable_wake_word=_parse_bool(os.getenv("ENABLE_WAKE_WORD"), ENABLE_WAKE_WORD),
         wake_word=os.getenv("WAKE_WORD", DEFAULT_WAKE_WORD).strip() or DEFAULT_WAKE_WORD,
-        tts_voice=os.getenv("TTS_VOICE", DEFAULT_TTS_VOICE).strip() or DEFAULT_TTS_VOICE,
         dry_run=dry_run,
     )

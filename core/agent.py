@@ -64,7 +64,7 @@ Aturan:
 2. Jika status tool `dry_run`, jelaskan ringkas rencana aksinya tanpa perubahan nyata.
 3. Jika status tool `cancelled`, sampaikan bahwa aksi dibatalkan pengguna.
 4. Jika terjadi error/timeout, rangkum penyebabnya dengan bahasa Indonesia sederhana dan ramah.
-5. Gunakan gaya bicara santai, hangat, dan natural seperti asisten manusia sehari-hari (hindari bahasa kaku/robot, jangan memakai markdown atau membacakan URL/path panjang), cukup 1-2 kalimat singkat yang enak didengar lewat suara TTS."""
+5. Jawab ringkas 1-3 kalimat agar enak dibaca di toast widget maupun didengar lewat suara TTS."""
 
 OLLAMA_SYSTEM_ADDON = """
 
