@@ -10,8 +10,10 @@ from PyQt6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QRegion
 from PyQt6.QtWidgets import (
     QApplication,
+    QComboBox,
     QDialog,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMenu,
@@ -23,7 +25,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from config.settings import MozzaSettings, save_widget_position
+from config.settings import MozzaSettings, save_env_value, save_widget_position
 from ui.worker_bridge import WorkerBridge
 from voice.feedback import STATE_VISUALS, TtsSpeaker, WidgetState
 from voice.listener import VoiceCaptureResult, VoiceListener
@@ -214,6 +216,23 @@ class FloatingVoiceWidget(QWidget):
         self.toast_label.hide()
         top_row.addWidget(self.toast_label, 1)
 
+        self.brain_combo = QComboBox()
+        self.brain_combo.setToolTip("Pilih Otak AI (Gemini Cloud atau Qwen Lokal via Ollama)")
+        self.brain_combo.addItem("Gemini 3.8", ("gemini", "gemini-3.8-flash"))
+        self.brain_combo.addItem("Qwen 7B", ("ollama", "qwen2.5:7b"))
+        self.brain_combo.addItem("Qwen 3B", ("ollama", "qwen2.5:3b"))
+        self.brain_combo.setStyleSheet(
+            "QComboBox { background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; "
+            "border-radius: 6px; padding: 2px 6px; font-size: 10px; font-weight: 600; }"
+            "QComboBox::drop-down { border: none; width: 14px; }"
+            "QComboBox QAbstractItemView { background-color: #0f172a; color: #e2e8f0; "
+            "selection-background-color: #0369a1; border: 1px solid #334155; }"
+        )
+        self._sync_brain_combo_selection()
+        self.brain_combo.currentIndexChanged.connect(self._on_brain_combo_changed)
+        self.brain_combo.hide()
+        top_row.addWidget(self.brain_combo)
+
         self.btn_wake_toggle = QPushButton(f"Panggil: {self.settings.wake_word}")
         self.btn_wake_toggle.setCheckable(True)
         self.btn_wake_toggle.setChecked(self.settings.enable_wake_word)
@@ -358,6 +377,22 @@ class FloatingVoiceWidget(QWidget):
         open_main_action.triggered.connect(self._open_main_window)
         menu.addAction(open_main_action)
 
+        brain_menu = menu.addMenu("Otak AI")
+        self._brain_actions: list[tuple[QAction, str, str]] = []
+        for label, provider, model_name in (
+            ("Gemini 3.8 Flash (Cloud)", "gemini", "gemini-3.8-flash"),
+            ("Qwen 7B Lokal (Ollama)", "ollama", "qwen2.5:7b"),
+            ("Qwen 3B Lokal (Ollama)", "ollama", "qwen2.5:3b"),
+        ):
+            act = QAction(label, self)
+            act.setCheckable(True)
+            act.triggered.connect(
+                lambda _checked=False, p=provider, m=model_name: self._switch_brain(p, m)
+            )
+            brain_menu.addAction(act)
+            self._brain_actions.append((act, provider, model_name))
+        self._sync_brain_menu_checks()
+
         settings_menu = menu.addMenu("Pengaturan")
         self.aot_action = QAction("Always on Top", self)
         self.aot_action.setCheckable(True)
@@ -438,6 +473,7 @@ class FloatingVoiceWidget(QWidget):
             self.setFixedSize(self.CHAT_SIZE)
             self.toast_label.setText(self._toast_text)
             self.toast_label.show()
+            self.brain_combo.show()
             self.btn_wake_toggle.show()
             self.btn_collapse.show()
             self.chat_view.show()
@@ -457,6 +493,7 @@ class FloatingVoiceWidget(QWidget):
         elif state == WidgetState.IDLE:
             self.setFixedSize(self.IDLE_SIZE)
             self.toast_label.hide()
+            self.brain_combo.hide()
             self.btn_wake_toggle.hide()
             self.btn_collapse.hide()
             self.chat_view.hide()
@@ -470,6 +507,7 @@ class FloatingVoiceWidget(QWidget):
             self.setFixedSize(self.CONFIRM_SIZE)
             self.toast_label.setText(self._toast_text)
             self.toast_label.show()
+            self.brain_combo.hide()
             self.btn_wake_toggle.hide()
             self.btn_collapse.hide()
             self.chat_view.hide()
@@ -483,6 +521,7 @@ class FloatingVoiceWidget(QWidget):
             self.setFixedSize(self.ACTIVE_SIZE)
             self.toast_label.setText(self._toast_text)
             self.toast_label.show()
+            self.brain_combo.hide()
             self.btn_wake_toggle.hide()
             self.btn_collapse.hide()
             self.chat_view.hide()
@@ -675,6 +714,82 @@ class FloatingVoiceWidget(QWidget):
     def _toggle_tts(self, checked: bool) -> None:
         self.settings.enable_tts_feedback = checked
         self.tts.set_enabled(checked)
+
+    def _sync_brain_combo_selection(self) -> None:
+        if not hasattr(self, "brain_combo"):
+            return
+        agent = self.bridge.agent
+        provider = getattr(agent, "brain_provider", self.settings.brain_provider)
+        model = getattr(agent, "model", "")
+        target_idx = 0
+        for idx in range(self.brain_combo.count()):
+            p, m = self.brain_combo.itemData(idx)
+            if p == provider and (provider == "gemini" or m == model):
+                target_idx = idx
+                break
+            if p == provider:
+                target_idx = idx
+        self.brain_combo.blockSignals(True)
+        self.brain_combo.setCurrentIndex(target_idx)
+        self.brain_combo.blockSignals(False)
+
+    def _sync_brain_menu_checks(self) -> None:
+        if not hasattr(self, "_brain_actions"):
+            return
+        agent = self.bridge.agent
+        provider = getattr(agent, "brain_provider", self.settings.brain_provider)
+        model = getattr(agent, "model", "")
+        for act, p, m in self._brain_actions:
+            checked = p == provider and (p == "gemini" or m == model)
+            act.setChecked(checked)
+
+    def _on_brain_combo_changed(self, index: int) -> None:
+        data = self.brain_combo.itemData(index)
+        if not data:
+            return
+        provider, model = data
+        self._switch_brain(provider, model)
+
+    def _switch_brain(self, provider: str, model: str) -> None:
+        api_key: str | None = None
+        if provider == "gemini":
+            existing_key = getattr(self.bridge.agent, "api_key", "") or self.settings.gemini_api_key
+            if not existing_key:
+                entered, ok = QInputDialog.getText(
+                    self,
+                    "GEMINI_API_KEY Diperlukan",
+                    "Masukkan GEMINI_API_KEY untuk memakai otak Gemini:",
+                    QLineEdit.EchoMode.Password,
+                )
+                if not ok or not entered.strip():
+                    self._sync_brain_combo_selection()
+                    self._sync_brain_menu_checks()
+                    return
+                api_key = entered.strip()
+                self.settings.gemini_api_key = api_key
+                save_env_value("GEMINI_API_KEY", api_key)
+
+        try:
+            active = self.bridge.agent.set_brain(provider, model=model, api_key=api_key)
+        except Exception as exc:
+            self._append_chat("mozza1", f"Gagal ganti otak AI: {exc}")
+            self._sync_brain_combo_selection()
+            self._sync_brain_menu_checks()
+            return
+
+        self.settings.brain_provider = provider
+        save_env_value("BRAIN_PROVIDER", provider)
+        if provider == "ollama":
+            self.settings.ollama_model = model
+            save_env_value("OLLAMA_MODEL", model)
+        else:
+            self.settings.gemini_model = model
+            save_env_value("GEMINI_MODEL", model)
+
+        self._sync_brain_combo_selection()
+        self._sync_brain_menu_checks()
+        self._append_chat("mozza1", f"Otak AI diganti ke: {active}")
+        self.set_visual_state(self._state, f"Otak: {active}")
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason == QSystemTrayIcon.ActivationReason.Trigger:

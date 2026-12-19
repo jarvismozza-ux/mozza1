@@ -290,6 +290,98 @@ class TestFloatingWidgetAndBridge(unittest.TestCase):
             widget.tts.stop()
             widget.close()
 
+    def test_ollama_qwen_brain_tool_calling_without_gemini_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = SafetyConfig(
+                allowed_folders=[Path(tmp)],
+                allowed_scripts_dir=PROJECT_ROOT / "scripts",
+                dry_run=True,
+            )
+            reg = ToolRegistry(cfg)
+            responses = iter(
+                [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "function": {
+                                        "name": "get_system_status",
+                                        "arguments": {},
+                                    }
+                                }
+                            ],
+                        }
+                    },
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "Status PC aman dan siap dipakai dengan otak Qwen lokal.",
+                        }
+                    },
+                ]
+            )
+
+            def fake_ollama_client(
+                base_url: str,
+                model: str,
+                messages: list[dict[str, Any]],
+                tools: list[dict[str, Any]],
+            ) -> dict[str, Any]:
+                self.assertEqual(model, "qwen2.5:7b")
+                self.assertTrue(len(tools) > 0)
+                return next(responses)
+
+            agent = MozzaAgent(
+                reg,
+                api_key="",
+                brain_provider="ollama",
+                ollama_model="qwen2.5:7b",
+                ollama_client=fake_ollama_client,
+                log_file=Path(tmp) / "automation.log",
+            )
+            result = agent.run_turn("Cek status PC")
+            self.assertEqual(result.reply, "Status PC aman dan siap dipakai dengan otak Qwen lokal.")
+            self.assertEqual([c.name for c in result.tool_calls], ["get_system_status"])
+
+    def test_widget_brain_combo_switches_to_qwen(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = SafetyConfig(
+                allowed_folders=[Path(tmp)],
+                allowed_scripts_dir=PROJECT_ROOT / "scripts",
+                dry_run=True,
+            )
+            reg = ToolRegistry(cfg)
+            client = FakeClient([_text_response("Siap!")])
+            agent = MozzaAgent(reg, client=client, api_key="dummy-key", log_file=Path(tmp) / "automation.log")
+            bridge = WorkerBridge(agent)
+            settings = load_settings(dry_run=True)
+            settings.gemini_api_key = "dummy-key"
+            settings.enable_tts_feedback = False
+            settings.enable_wake_word = False
+
+            widget = FloatingVoiceWidget(settings=settings, bridge=bridge, log_path=Path(tmp) / "automation.log")
+            widget.set_chat_open(True)
+            self.assertFalse(widget.brain_combo.isHidden())
+
+            with patch("ui.floating_widget.save_env_value") as mock_save:
+                qwen_idx = widget.brain_combo.findText("Qwen 7B")
+                self.assertGreaterEqual(qwen_idx, 0)
+                widget.brain_combo.setCurrentIndex(qwen_idx)
+
+                self.assertEqual(agent.brain_provider, "ollama")
+                self.assertEqual(agent.model, "qwen2.5:7b")
+                mock_save.assert_any_call("BRAIN_PROVIDER", "ollama")
+                mock_save.assert_any_call("OLLAMA_MODEL", "qwen2.5:7b")
+
+            widget.listener.stop_wake_word_listener()
+            widget.listener.stop_hotkey_listener()
+            widget.tts.stop()
+            widget.close()
+
 
 if __name__ == "__main__":
     unittest.main()

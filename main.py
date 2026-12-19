@@ -60,7 +60,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--model",
         type=str,
         default=None,
-        help="Override model Gemini (default dari GEMINI_MODEL atau gemini-4-hydrogen).",
+        help="Override nama model (Gemini atau Ollama/Qwen).",
+    )
+    parser.add_argument(
+        "--brain",
+        type=str,
+        choices=["gemini", "ollama", "qwen"],
+        default=None,
+        help="Pilih otak AI: 'gemini' atau 'ollama'/'qwen' (lokal).",
     )
     parser.add_argument(
         "--yes",
@@ -77,7 +84,7 @@ def _run_cli(agent: MozzaAgent, once_cmd: str | None) -> int:
         return 0 if not res.errors else 1
 
     print("\n" + "=" * 56)
-    print(f"  mozza1 CLI • Model: {agent.model} • Dry-Run: {agent.registry.config.dry_run}")
+    print(f"  mozza1 CLI • Otak: {agent.brain_provider} ({agent.model}) • Dry-Run: {agent.registry.config.dry_run}")
     print("  Ketik 'tools', 'clear', atau 'exit'.")
     print("=" * 56 + "\n")
 
@@ -104,30 +111,17 @@ def _run_cli(agent: MozzaAgent, once_cmd: str | None) -> int:
         print(f"\nmozza1> {res.reply}\n")
 
 
-def _save_api_key_to_env(env_path: Path, api_key: str) -> None:
-    lines: list[str] = []
-    if env_path.exists():
-        lines = env_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-    updated = False
-    new_lines: list[str] = []
-    for line in lines:
-        if line.strip().startswith("GEMINI_API_KEY="):
-            new_lines.append(f"GEMINI_API_KEY={api_key}")
-            updated = True
-        else:
-            new_lines.append(line)
-    if not updated:
-        new_lines.insert(0, f"GEMINI_API_KEY={api_key}")
-    env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
-
-
 def main(argv: list[str] | None = None) -> int:
     base_dir = Path(__file__).resolve().parent
     env_path = base_dir / ".env"
     load_dotenv(env_path)
 
     args = parse_args(argv)
-    settings = load_settings(dry_run=args.dry_run, model_override=args.model)
+    settings = load_settings(
+        dry_run=args.dry_run,
+        model_override=args.model,
+        brain_override=args.brain,
+    )
     safety_cfg = load_safety_config(
         dry_run=args.dry_run,
         base_dir=base_dir,
@@ -139,16 +133,20 @@ def main(argv: list[str] | None = None) -> int:
         try:
             agent = MozzaAgent(
                 registry=registry,
+                brain_provider=settings.brain_provider,
                 api_key=settings.gemini_api_key,
                 model=settings.gemini_model,
+                ollama_base_url=settings.ollama_base_url,
+                ollama_model=settings.ollama_model,
             )
         except ValueError as exc:
             print(f"[Konfigurasi Belum Lengkap] {exc}", file=sys.stderr)
             return 1
         return _run_cli(agent, args.once)
 
-    import traceback
     from PyQt6.QtWidgets import QApplication, QInputDialog, QLineEdit, QMessageBox
+    from config.settings import save_env_value
+    from core.ollama_brain import check_ollama_online
     from ui.floating_widget import FloatingVoiceWidget
     from ui.worker_bridge import WorkerBridge
 
@@ -156,31 +154,41 @@ def main(argv: list[str] | None = None) -> int:
     app.setQuitOnLastWindowClosed(False)
 
     try:
-        if not settings.gemini_api_key or settings.gemini_api_key == "your_gemini_api_key_here":
-            key_input, ok = QInputDialog.getText(
-                None,
-                "Setup mozza1 — GEMINI_API_KEY",
-                "GEMINI_API_KEY belum diisi.\nTempel API key Gemini dari https://aistudio.google.com/apikey:",
-                QLineEdit.EchoMode.Password,
-            )
-            if ok and key_input.strip():
-                settings.gemini_api_key = key_input.strip()
-                _save_api_key_to_env(env_path, settings.gemini_api_key)
+        if (
+            settings.brain_provider == "gemini"
+            and (not settings.gemini_api_key or settings.gemini_api_key == "your_gemini_api_key_here")
+        ):
+            if check_ollama_online(settings.ollama_base_url):
+                settings.brain_provider = "ollama"
             else:
-                QMessageBox.warning(
+                key_input, ok = QInputDialog.getText(
                     None,
-                    "mozza1 — API Key Diperlukan",
-                    "GEMINI_API_KEY belum diisi.\nIsi GEMINI_API_KEY di file .env lalu buka kembali mozza1.",
+                    "Setup mozza1 — GEMINI_API_KEY",
+                    "GEMINI_API_KEY belum diisi (dan Ollama lokal tidak aktif).\n"
+                    "Tempel API key Gemini, atau batalkan untuk memakai Qwen lokal nanti:",
+                    QLineEdit.EchoMode.Password,
                 )
-                return 1
+                if ok and key_input.strip():
+                    settings.gemini_api_key = key_input.strip()
+                    save_env_value("GEMINI_API_KEY", settings.gemini_api_key, env_path)
+                else:
+                    QMessageBox.warning(
+                        None,
+                        "mozza1 — Otak AI Belum Siap",
+                        "Nyalakan Ollama (untuk Qwen lokal) atau isi GEMINI_API_KEY di .env.",
+                    )
+                    return 1
 
-        print("[mozza1] Menginisialisasi Gemini agent...", flush=True)
+        print("[mozza1] Menginisialisasi agent...", flush=True)
         agent = MozzaAgent(
             registry=registry,
+            brain_provider=settings.brain_provider,
             api_key=settings.gemini_api_key,
             model=settings.gemini_model,
+            ollama_base_url=settings.ollama_base_url,
+            ollama_model=settings.ollama_model,
         )
-        print(f"[mozza1] Model aktif: {agent.model}", flush=True)
+        print(f"[mozza1] Otak aktif: {agent.brain_provider} ({agent.model})", flush=True)
         bridge = WorkerBridge(agent)
         widget = FloatingVoiceWidget(settings=settings, bridge=bridge)
         widget.show()

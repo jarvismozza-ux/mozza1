@@ -13,10 +13,17 @@ from typing import Any, Callable
 from google import genai
 from google.genai import types
 
+from core.ollama_brain import (
+    build_ollama_tools_schema,
+    list_ollama_models,
+    ollama_chat_request,
+)
 from core.registry import ToolRegistry
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 DEFAULT_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-4-hydrogen")
+DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
+DEFAULT_OLLAMA_MODEL = "qwen2.5:7b"
 MAX_TOOL_ROUNDS = 8
 
 SYSTEM_INSTRUCTION = """Kamu adalah mozza1, asisten kontrol PC pribadi yang cepat, santai, dan cerdas.
@@ -101,38 +108,79 @@ def _extract_response_text(response: Any) -> str:
 
 
 class MozzaAgent:
-    """Agen Gemini utama mozza1 yang mendukung teks, audio multimodal, dan Function Calling."""
+    """Agen utama mozza1 yang mendukung otak Gemini (cloud) maupun Qwen (Ollama lokal)."""
 
     def __init__(
         self,
         registry: ToolRegistry,
         *,
+        brain_provider: str = "gemini",
         api_key: str | None = None,
         model: str | None = None,
+        ollama_base_url: str | None = None,
+        ollama_model: str | None = None,
         log_file: Path | None = None,
         client: Any | None = None,
+        ollama_client: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         self.registry = registry
-        self.model = (model or os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)).strip() or DEFAULT_GEMINI_MODEL
+        self.brain_provider = "ollama" if brain_provider.strip().lower() in {"ollama", "qwen", "local"} else "gemini"
+        self.api_key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
+        self.gemini_model = (model or os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)).strip() or DEFAULT_GEMINI_MODEL
+        self.ollama_base_url = (ollama_base_url or os.getenv("OLLAMA_BASE_URL", DEFAULT_OLLAMA_URL)).strip() or DEFAULT_OLLAMA_URL
+        self.ollama_model = (ollama_model or os.getenv("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)).strip() or DEFAULT_OLLAMA_MODEL
         self.logger = setup_logger(log_file)
         self.history: list[types.Content] = []
+        self.ollama_history: list[dict[str, Any]] = []
+        self.ollama_client = ollama_client or ollama_chat_request
+        self.client: Any | None = client
 
-        if client is not None:
-            self.client = client
+        if self.brain_provider == "gemini" and self.client is None:
+            self._ensure_gemini_client()
+
+    @property
+    def model(self) -> str:
+        return self.ollama_model if self.brain_provider == "ollama" else self.gemini_model
+
+    def _ensure_gemini_client(self) -> None:
+        if self.client is not None:
+            return
+        if not self.api_key or self.api_key == "your_gemini_api_key_here":
+            raise ValueError(
+                "GEMINI_API_KEY belum diatur. Isi .env atau pilih otak Qwen (Ollama) lokal."
+            )
+        self.client = genai.Client(api_key=self.api_key)
+
+    def set_brain(
+        self,
+        provider: str,
+        *,
+        model: str | None = None,
+        api_key: str | None = None,
+    ) -> str:
+        """Mengganti otak aktif secara langsung antara 'gemini' dan 'ollama' (Qwen)."""
+        normalized = "ollama" if provider.strip().lower() in {"ollama", "qwen", "local"} else "gemini"
+        if api_key is not None and api_key.strip():
+            self.api_key = api_key.strip()
+        if normalized == "ollama":
+            if model and model.strip():
+                self.ollama_model = model.strip()
+            self.brain_provider = "ollama"
         else:
-            resolved_key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
-            if not resolved_key or resolved_key == "your_gemini_api_key_here":
-                raise ValueError(
-                    "GEMINI_API_KEY belum diatur. Salin .env.example menjadi .env lalu isi API key Anda."
-                )
-            self.client = genai.Client(api_key=resolved_key)
+            if model and model.strip():
+                self.gemini_model = model.strip()
+            self._ensure_gemini_client()
+            self.brain_provider = "gemini"
+        self.logger.info("BRAIN_SWITCH | provider=%s | model=%s", self.brain_provider, self.model)
+        return self.model
 
     def reset_history(self) -> None:
         self.history.clear()
+        self.ollama_history.clear()
         self.logger.info("SESSION_RESET")
 
     def _build_config(self, model_name: str | None = None) -> types.GenerateContentConfig:
-        target = (model_name or self.model).lower()
+        target = (model_name or self.gemini_model).lower()
         mode_note = (
             "\n\nSTATUS: MODE DRY-RUN AKTIF. Tool sensitif hanya simulasi."
             if self.registry.config.dry_run
@@ -160,9 +208,17 @@ class MozzaAgent:
         confirm_fn: Callable[[str, dict[str, Any]], bool] | None = None,
         on_status: Callable[[str, str], None] | None = None,
     ) -> AgentTurnResult:
-        """Mengirim audio suara langsung ke Gemini multimodal untuk dipahami dan dieksekusi."""
+        """Mengirim audio suara langsung ke Gemini multimodal (atau beri info jika mode Qwen tanpa STT lokal)."""
         if not audio_bytes:
             return AgentTurnResult(reply="Audio kosong, tidak ada suara yang tertangkap.")
+
+        if self.brain_provider == "ollama":
+            return AgentTurnResult(
+                reply=(
+                    "Mode otak Qwen (Ollama) aktif: kirim perintah lewat ketik di chat, "
+                    "aktifkan VOICE_STT_MODE=faster_whisper untuk suara lokal, atau ganti otak ke Gemini untuk audio langsung."
+                )
+            )
 
         self.logger.info("USER_AUDIO_INPUT | bytes=%d | mime=%s", len(audio_bytes), mime_type)
         content = types.Content(
@@ -183,21 +239,147 @@ class MozzaAgent:
         confirm_fn: Callable[[str, dict[str, Any]], bool] | None = None,
         on_status: Callable[[str, str], None] | None = None,
     ) -> AgentTurnResult:
-        """Memproses perintah teks bahasa alami melalui Gemini Function Calling."""
+        """Memproses perintah teks bahasa alami melalui otak aktif (Gemini atau Qwen Ollama)."""
         cleaned_input = user_input.strip()
         if not cleaned_input:
             return AgentTurnResult(reply="Silakan masukkan atau ucapkan perintah terlebih dahulu.")
 
         self.logger.info(
-            "USER_INPUT | dry_run=%s | text=%s",
+            "USER_INPUT | brain=%s | model=%s | dry_run=%s | text=%s",
+            self.brain_provider,
+            self.model,
             self.registry.config.dry_run,
             _safe_json(cleaned_input),
         )
+        if self.brain_provider == "ollama":
+            return self._run_ollama_loop(cleaned_input, confirm_fn=confirm_fn, on_status=on_status)
+
         content = types.Content(
             role="user",
             parts=[types.Part.from_text(text=cleaned_input)],
         )
         return self._run_content_loop(content, confirm_fn=confirm_fn, on_status=on_status)
+
+    def _run_ollama_loop(
+        self,
+        user_text: str,
+        *,
+        confirm_fn: Callable[[str, dict[str, Any]], bool] | None = None,
+        on_status: Callable[[str, str], None] | None = None,
+    ) -> AgentTurnResult:
+        self.ollama_history.append({"role": "user", "content": user_text})
+        executed_calls: list[ToolCallRecord] = []
+        turn_errors: list[dict[str, Any]] = []
+        tools_schema = build_ollama_tools_schema(self.registry.get_gemini_tools())
+
+        mode_note = (
+            "\n\nSTATUS: MODE DRY-RUN AKTIF. Tool sensitif hanya simulasi."
+            if self.registry.config.dry_run
+            else ""
+        )
+        sys_msg = {"role": "system", "content": SYSTEM_INSTRUCTION + mode_note}
+
+        for _ in range(MAX_TOOL_ROUNDS):
+            if on_status:
+                on_status("thinking", f"Qwen ({self.ollama_model}) berpikir...")
+            messages = [sys_msg, *self.ollama_history[-12:]]
+            try:
+                resp = self.ollama_client(
+                    self.ollama_base_url,
+                    self.ollama_model,
+                    messages,
+                    tools=tools_schema,
+                )
+            except Exception as exc:
+                # Fallback jika model 7b belum terpasang dan ada model lokal lain (misal qwen2.5:3b)
+                if "404" in str(exc) or "not found" in str(exc).lower():
+                    avail = list_ollama_models(self.ollama_base_url)
+                    fallback = next((m for m in avail if "qwen" in m.lower()), avail[0] if avail else "")
+                    if fallback and fallback != self.ollama_model:
+                        self.logger.info("OLLAMA_MODEL_FALLBACK | from=%s | to=%s", self.ollama_model, fallback)
+                        self.ollama_model = fallback
+                        resp = self.ollama_client(
+                            self.ollama_base_url,
+                            self.ollama_model,
+                            messages,
+                            tools=tools_schema,
+                        )
+                    else:
+                        err_msg = f"Gagal menghubungi Ollama ({self.ollama_model}): {exc}"
+                        self.logger.error("OLLAMA_ERROR | %s", err_msg)
+                        turn_errors.append({"error_type": type(exc).__name__, "message": err_msg})
+                        return AgentTurnResult(
+                            reply=f"Pastikan Ollama aktif dan model {self.ollama_model} sudah di-pull ({exc}).",
+                            tool_calls=executed_calls,
+                            errors=turn_errors,
+                        )
+                else:
+                    err_msg = f"Gagal menghubungi Ollama ({self.ollama_model}): {exc}"
+                    self.logger.error("OLLAMA_ERROR | %s", err_msg)
+                    turn_errors.append({"error_type": type(exc).__name__, "message": err_msg})
+                    return AgentTurnResult(
+                        reply=f"Gagal menghubungi Ollama lokal ({self.ollama_model}): {exc}",
+                        tool_calls=executed_calls,
+                        errors=turn_errors,
+                    )
+
+            msg = resp.get("message") or {}
+            tool_calls = msg.get("tool_calls") or []
+            self.ollama_history.append(
+                {
+                    "role": "assistant",
+                    "content": msg.get("content") or "",
+                    **({"tool_calls": tool_calls} if tool_calls else {}),
+                }
+            )
+
+            if not tool_calls:
+                reply = str(msg.get("content") or "").strip() or "Selesai."
+                self.logger.info("ASSISTANT_REPLY | %s", _safe_json(reply))
+                return AgentTurnResult(reply=reply, tool_calls=executed_calls, errors=turn_errors)
+
+            for tc in tool_calls:
+                fn = tc.get("function") or {}
+                tool_name = str(fn.get("name") or "")
+                raw_args = fn.get("arguments")
+                if isinstance(raw_args, str):
+                    try:
+                        raw_args = json.loads(raw_args)
+                    except json.JSONDecodeError:
+                        raw_args = {}
+                tool_args = dict(raw_args) if isinstance(raw_args, dict) else {}
+
+                meta = self.registry.get_tool(tool_name)
+                if on_status:
+                    toast = meta.toast_label if meta else f"Menjalankan {tool_name}..."
+                    on_status("executing", toast)
+
+                self.logger.info("TOOL_CALL | name=%s | args=%s", tool_name, _safe_json(tool_args))
+                result = self.registry.execute(
+                    tool_name=tool_name,
+                    args=tool_args,
+                    confirm_fn=confirm_fn,
+                )
+                executed_calls.append(ToolCallRecord(name=tool_name, args=tool_args, result=result))
+                if result.get("status") in {"error", "timeout"}:
+                    self.logger.error("TOOL_ERROR | name=%s | result=%s", tool_name, _safe_json(result))
+                    turn_errors.append(result)
+                else:
+                    self.logger.info(
+                        "TOOL_RESULT | name=%s | status=%s | result=%s",
+                        tool_name,
+                        result.get("status"),
+                        _safe_json(result),
+                    )
+                self.ollama_history.append(
+                    {
+                        "role": "tool",
+                        "content": _safe_json(result),
+                    }
+                )
+
+        fallback_msg = f"Proses dihentikan setelah {MAX_TOOL_ROUNDS} putaran tool."
+        return AgentTurnResult(reply=fallback_msg, tool_calls=executed_calls, errors=turn_errors)
 
     @staticmethod
     def _is_transient_capacity_error(exc: Exception) -> bool:
@@ -223,7 +405,7 @@ class MozzaAgent:
             else list(DEFAULT_FALLBACK_MODELS)
         )
         ordered: list[str] = []
-        for m in [self.model, *extras]:
+        for m in [self.gemini_model, *extras]:
             if m and m not in ordered:
                 ordered.append(m)
         return ordered
