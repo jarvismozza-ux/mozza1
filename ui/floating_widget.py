@@ -154,7 +154,13 @@ class FloatingVoiceWidget(QWidget):
         self._reset_timer.setSingleShot(True)
         self._reset_timer.timeout.connect(self._return_to_idle)
 
-        self.move(settings.widget_last_pos[0], settings.widget_last_pos[1])
+        pos_x, pos_y = settings.widget_last_pos
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            geom = screen.availableGeometry()
+            pos_x = max(geom.left() + 8, min(pos_x, geom.right() - self.IDLE_SIZE.width() - 8))
+            pos_y = max(geom.top() + 8, min(pos_y, geom.bottom() - self.IDLE_SIZE.height() - 8))
+        self.move(pos_x, pos_y)
         self.set_visual_state(WidgetState.IDLE)
         self.listener.start_hotkey_listener()
 

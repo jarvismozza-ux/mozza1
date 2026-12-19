@@ -83,9 +83,27 @@ def _run_cli(agent: MozzaAgent, once_cmd: str | None) -> int:
         print(f"\nmozza1> {res.reply}\n")
 
 
+def _save_api_key_to_env(env_path: Path, api_key: str) -> None:
+    lines: list[str] = []
+    if env_path.exists():
+        lines = env_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    updated = False
+    new_lines: list[str] = []
+    for line in lines:
+        if line.strip().startswith("GEMINI_API_KEY="):
+            new_lines.append(f"GEMINI_API_KEY={api_key}")
+            updated = True
+        else:
+            new_lines.append(line)
+    if not updated:
+        new_lines.insert(0, f"GEMINI_API_KEY={api_key}")
+    env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+
+
 def main(argv: list[str] | None = None) -> int:
     base_dir = Path(__file__).resolve().parent
-    load_dotenv(base_dir / ".env")
+    env_path = base_dir / ".env"
+    load_dotenv(env_path)
 
     args = parse_args(argv)
     settings = load_settings(dry_run=args.dry_run, model_override=args.model)
@@ -96,30 +114,68 @@ def main(argv: list[str] | None = None) -> int:
     )
     registry = ToolRegistry(safety_cfg)
 
-    try:
-        agent = MozzaAgent(
-            registry=registry,
-            api_key=settings.gemini_api_key,
-            model=settings.gemini_model,
-        )
-    except ValueError as exc:
-        print(f"[Konfigurasi Belum Lengkap] {exc}", file=sys.stderr)
-        return 1
-
     if args.cli or args.once is not None:
+        try:
+            agent = MozzaAgent(
+                registry=registry,
+                api_key=settings.gemini_api_key,
+                model=settings.gemini_model,
+            )
+        except ValueError as exc:
+            print(f"[Konfigurasi Belum Lengkap] {exc}", file=sys.stderr)
+            return 1
         return _run_cli(agent, args.once)
 
-    from PyQt6.QtWidgets import QApplication
+    import traceback
+    from PyQt6.QtWidgets import QApplication, QInputDialog, QLineEdit, QMessageBox
     from ui.floating_widget import FloatingVoiceWidget
     from ui.worker_bridge import WorkerBridge
 
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
 
-    bridge = WorkerBridge(agent)
-    widget = FloatingVoiceWidget(settings=settings, bridge=bridge)
-    widget.show()
-    return app.exec()
+    try:
+        if not settings.gemini_api_key or settings.gemini_api_key == "your_gemini_api_key_here":
+            key_input, ok = QInputDialog.getText(
+                None,
+                "Setup mozza1 — GEMINI_API_KEY",
+                "GEMINI_API_KEY belum diisi.\nTempel API key Gemini dari https://aistudio.google.com/apikey:",
+                QLineEdit.EchoMode.Password,
+            )
+            if ok and key_input.strip():
+                settings.gemini_api_key = key_input.strip()
+                _save_api_key_to_env(env_path, settings.gemini_api_key)
+            else:
+                QMessageBox.warning(
+                    None,
+                    "mozza1 — API Key Diperlukan",
+                    "GEMINI_API_KEY belum diisi.\nIsi GEMINI_API_KEY di file .env lalu buka kembali mozza1.",
+                )
+                return 1
+
+        agent = MozzaAgent(
+            registry=registry,
+            api_key=settings.gemini_api_key,
+            model=settings.gemini_model,
+        )
+        bridge = WorkerBridge(agent)
+        widget = FloatingVoiceWidget(settings=settings, bridge=bridge)
+        widget.show()
+        widget.raise_()
+        widget.activateWindow()
+        return app.exec()
+    except Exception:
+        err_trace = traceback.format_exc()
+        log_dir = base_dir / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        err_file = log_dir / "startup_error.log"
+        err_file.write_text(err_trace, encoding="utf-8")
+        QMessageBox.critical(
+            None,
+            "mozza1 Gagal Dibuka",
+            f"Terjadi error saat menyalakan mozza1.\nDetail tersimpan di:\n{err_file}\n\n{err_trace[-500:]}",
+        )
+        return 1
 
 
 if __name__ == "__main__":
