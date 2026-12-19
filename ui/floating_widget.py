@@ -1,7 +1,8 @@
-"""Widget melayang always-on-top PyQt6 untuk input suara & kontrol PC langsung untuk mozza1."""
+"""Widget melayang always-on-top PyQt6 dengan panel chat & pemicu suara untuk mozza1."""
 
 from __future__ import annotations
 
+import html
 from pathlib import Path
 from typing import Any
 
@@ -11,11 +12,12 @@ from PyQt6.QtWidgets import (
     QApplication,
     QDialog,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
+    QLineEdit,
     QMenu,
     QPushButton,
     QSystemTrayIcon,
+    QTextBrowser,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -28,7 +30,6 @@ from voice.listener import VoiceCaptureResult, VoiceListener
 
 
 def _create_orb_icon(color_hex: str = "#38bdf8") -> QIcon:
-    """Membuat ikon tray dan tombol lingkaran secara programatik tanpa aset gambar eksternal."""
     pix = QPixmap(64, 64)
     pix.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pix)
@@ -44,7 +45,7 @@ def _create_orb_icon(color_hex: str = "#38bdf8") -> QIcon:
 
 
 class MainStatusDialog(QDialog):
-    """Jendela utama ringan untuk melihat daftar tool dan log aktivitas terbaru."""
+    """Jendela info tool & log aktivitas terbaru (logs/automation.log)."""
 
     def __init__(self, bridge: WorkerBridge, log_path: Path, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -97,9 +98,10 @@ class MainStatusDialog(QDialog):
 
 
 class FloatingVoiceWidget(QWidget):
-    """Widget melayang frameless, transparan, always-on-top untuk perintah suara langsung."""
+    """Widget melayang always-on-top: klik untuk buka Chat & Mic, atau panggil 'Mozza' / Ctrl+Space."""
 
     _hotkey_signal = pyqtSignal()
+    _wake_signal = pyqtSignal()
     _audio_level_signal = pyqtSignal(float)
     _audio_captured_signal = pyqtSignal(object)
     _audio_error_signal = pyqtSignal(str)
@@ -107,6 +109,7 @@ class FloatingVoiceWidget(QWidget):
     IDLE_SIZE = QSize(56, 56)
     ACTIVE_SIZE = QSize(340, 74)
     CONFIRM_SIZE = QSize(370, 128)
+    CHAT_SIZE = QSize(368, 450)
 
     def __init__(
         self,
@@ -124,6 +127,8 @@ class FloatingVoiceWidget(QWidget):
 
         self._state = WidgetState.IDLE
         self._toast_text = STATE_VISUALS[WidgetState.IDLE].label
+        self._chat_open = False
+        self._chat_entries: list[tuple[str, str]] = []
         self._audio_level = 0.0
         self._pulse_phase = 0
         self._drag_origin: QPoint | None = None
@@ -135,7 +140,9 @@ class FloatingVoiceWidget(QWidget):
             silence_timeout_sec=settings.voice_silence_timeout_sec,
             stt_mode=settings.voice_stt_mode,
             wake_word=settings.wake_word,
+            enable_wake_word=settings.enable_wake_word,
             on_hotkey=lambda: self._hotkey_signal.emit(),
+            on_wake_word=lambda: self._wake_signal.emit(),
             on_level=lambda lvl: self._audio_level_signal.emit(lvl),
             on_captured=lambda res: self._audio_captured_signal.emit(res),
             on_error=lambda err: self._audio_error_signal.emit(err),
@@ -163,6 +170,17 @@ class FloatingVoiceWidget(QWidget):
         self.move(pos_x, pos_y)
         self.set_visual_state(WidgetState.IDLE)
         self.listener.start_hotkey_listener()
+        self.listener.start_wake_word_listener()
+
+        self._append_chat(
+            "mozza1",
+            f"Siap Bos! Ketik di bawah, klik Mic, tekan {settings.voice_hotkey}, "
+            f"atau panggil \"{settings.wake_word}\" untuk mulai.",
+        )
+
+    @property
+    def is_chat_open(self) -> bool:
+        return self._chat_open
 
     def _setup_window_flags(self) -> None:
         flags = (
@@ -178,11 +196,12 @@ class FloatingVoiceWidget(QWidget):
     def _setup_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 10, 10, 10)
-        root.setSpacing(6)
+        root.setSpacing(8)
 
+        # Header / Orb row
         top_row = QHBoxLayout()
         top_row.setContentsMargins(0, 0, 0, 0)
-        top_row.setSpacing(10)
+        top_row.setSpacing(8)
 
         self.orb_label = QLabel("M")
         self.orb_label.setFixedSize(36, 36)
@@ -194,24 +213,60 @@ class FloatingVoiceWidget(QWidget):
         self.toast_label.setStyleSheet("color: #f8fafc; font-size: 12px; font-weight: 600;")
         self.toast_label.hide()
         top_row.addWidget(self.toast_label, 1)
+
+        self.btn_wake_toggle = QPushButton(f"Panggil: {self.settings.wake_word}")
+        self.btn_wake_toggle.setCheckable(True)
+        self.btn_wake_toggle.setChecked(self.settings.enable_wake_word)
+        self.btn_wake_toggle.setToolTip("Aktifkan/matikan pemicu suara tanpa sentuh")
+        self.btn_wake_toggle.setStyleSheet(
+            "QPushButton { background-color: #1e293b; color: #94a3b8; border: 1px solid #334155; "
+            "border-radius: 6px; padding: 3px 7px; font-size: 10px; font-weight: 600; }"
+            "QPushButton:checked { background-color: #0369a1; color: #e0f2fe; border-color: #38bdf8; }"
+        )
+        self.btn_wake_toggle.toggled.connect(self._toggle_wake_word)
+        self.btn_wake_toggle.hide()
+        top_row.addWidget(self.btn_wake_toggle)
+
+        self.btn_collapse = QPushButton("—")
+        self.btn_collapse.setFixedSize(24, 24)
+        self.btn_collapse.setToolTip("Perkecil ke ikon melayang")
+        self.btn_collapse.setStyleSheet(
+            "QPushButton { background-color: #1e293b; color: #cbd5e1; border: 1px solid #334155; "
+            "border-radius: 6px; font-weight: 700; }"
+            "QPushButton:hover { background-color: #334155; }"
+        )
+        self.btn_collapse.clicked.connect(lambda: self.set_chat_open(False))
+        self.btn_collapse.hide()
+        top_row.addWidget(self.btn_collapse)
+
         root.addLayout(top_row)
+
+        # Area riwayat chat
+        self.chat_view = QTextBrowser()
+        self.chat_view.setOpenExternalLinks(True)
+        self.chat_view.setStyleSheet(
+            "QTextBrowser { background-color: #0f172a; color: #e2e8f0; border: 1px solid #1e293b; "
+            "border-radius: 10px; padding: 8px; font-size: 12px; }"
+        )
+        self.chat_view.hide()
+        root.addWidget(self.chat_view, 1)
 
         # Mini dialog konfirmasi (oranye) untuk aksi sensitif
         self.confirm_row = QHBoxLayout()
-        self.confirm_row.setContentsMargins(46, 0, 0, 0)
+        self.confirm_row.setContentsMargins(0, 0, 0, 0)
         self.confirm_row.setSpacing(8)
 
         self.btn_approve = QPushButton("Setujui")
         self.btn_approve.setStyleSheet(
             "QPushButton { background-color: #22c55e; color: #052e16; border: none; "
-            "border-radius: 6px; padding: 4px 12px; font-size: 11px; font-weight: 700; }"
+            "border-radius: 6px; padding: 5px 12px; font-size: 11px; font-weight: 700; }"
         )
         self.btn_approve.clicked.connect(lambda: self._handle_confirmation(True))
 
         self.btn_cancel = QPushButton("Batal")
         self.btn_cancel.setStyleSheet(
             "QPushButton { background-color: #ef4444; color: #ffffff; border: none; "
-            "border-radius: 6px; padding: 4px 12px; font-size: 11px; font-weight: 700; }"
+            "border-radius: 6px; padding: 5px 12px; font-size: 11px; font-weight: 700; }"
         )
         self.btn_cancel.clicked.connect(lambda: self._handle_confirmation(False))
 
@@ -221,6 +276,48 @@ class FloatingVoiceWidget(QWidget):
         self.btn_approve.hide()
         self.btn_cancel.hide()
         root.addLayout(self.confirm_row)
+
+        # Bar input teks + tombol Mic + Kirim (saat mode Chat terbuka)
+        self.input_row = QHBoxLayout()
+        self.input_row.setContentsMargins(0, 0, 0, 0)
+        self.input_row.setSpacing(6)
+
+        self.btn_mic = QPushButton("Mic")
+        self.btn_mic.setFixedHeight(32)
+        self.btn_mic.setToolTip(f"Rekam suara ({self.settings.voice_hotkey})")
+        self.btn_mic.setStyleSheet(
+            "QPushButton { background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; "
+            "border-radius: 8px; padding: 0 10px; font-size: 11px; font-weight: 700; }"
+            "QPushButton:hover { border-color: #38bdf8; }"
+        )
+        self.btn_mic.clicked.connect(self.toggle_voice_capture)
+
+        self.chat_input = QLineEdit()
+        self.chat_input.setFixedHeight(32)
+        self.chat_input.setPlaceholderText("Ketik perintah untuk mozza1...")
+        self.chat_input.setStyleSheet(
+            "QLineEdit { background-color: #0f172a; color: #f8fafc; border: 1px solid #334155; "
+            "border-radius: 8px; padding: 0 10px; font-size: 12px; }"
+            "QLineEdit:focus { border-color: #38bdf8; }"
+        )
+        self.chat_input.returnPressed.connect(self._send_text_from_input)
+
+        self.btn_send = QPushButton("Kirim")
+        self.btn_send.setFixedHeight(32)
+        self.btn_send.setStyleSheet(
+            "QPushButton { background-color: #0ea5e9; color: #082f49; border: none; "
+            "border-radius: 8px; padding: 0 12px; font-size: 11px; font-weight: 700; }"
+            "QPushButton:hover { background-color: #38bdf8; }"
+        )
+        self.btn_send.clicked.connect(self._send_text_from_input)
+
+        self.input_row.addWidget(self.btn_mic)
+        self.input_row.addWidget(self.chat_input, 1)
+        self.input_row.addWidget(self.btn_send)
+        self.btn_mic.hide()
+        self.chat_input.hide()
+        self.btn_send.hide()
+        root.addLayout(self.input_row)
 
     def _setup_tray(self) -> None:
         self.tray = QSystemTrayIcon(_create_orb_icon(), self)
@@ -237,17 +334,27 @@ class FloatingVoiceWidget(QWidget):
             "QMenu::item:selected { background-color: #0284c7; }"
         )
 
+        toggle_chat_action = QAction("Tutup Chat" if self._chat_open else "Buka Chat & Test", self)
+        toggle_chat_action.triggered.connect(lambda: self.set_chat_open(not self._chat_open))
+        menu.addAction(toggle_chat_action)
+
+        voice_action = QAction(f"Rekam Suara ({self.settings.voice_hotkey})", self)
+        voice_action.triggered.connect(self.toggle_voice_capture)
+        menu.addAction(voice_action)
+
+        self.wake_action = QAction(f"Pemicu Suara ('{self.settings.wake_word}')", self)
+        self.wake_action.setCheckable(True)
+        self.wake_action.setChecked(self.listener.enable_wake_word)
+        self.wake_action.triggered.connect(self._toggle_wake_word)
+        menu.addAction(self.wake_action)
+
         self.pause_action = QAction("Pause Listener", self)
         self.pause_action.setCheckable(True)
         self.pause_action.setChecked(self.listener.paused)
         self.pause_action.triggered.connect(self._toggle_pause_listener)
         menu.addAction(self.pause_action)
 
-        type_cmd_action = QAction("Ketik Perintah Cepat...", self)
-        type_cmd_action.triggered.connect(self._prompt_text_command)
-        menu.addAction(type_cmd_action)
-
-        open_main_action = QAction("Buka Aplikasi Utama", self)
+        open_main_action = QAction("Buka Log & Tool", self)
         open_main_action.triggered.connect(self._open_main_window)
         menu.addAction(open_main_action)
 
@@ -272,6 +379,7 @@ class FloatingVoiceWidget(QWidget):
 
     def _connect_signals(self) -> None:
         self._hotkey_signal.connect(self.toggle_voice_capture)
+        self._wake_signal.connect(self._on_wake_word_triggered)
         self._audio_level_signal.connect(self._on_audio_level)
         self._audio_captured_signal.connect(self._on_audio_captured)
         self._audio_error_signal.connect(self._on_audio_error)
@@ -281,15 +389,80 @@ class FloatingVoiceWidget(QWidget):
         self.bridge.turn_completed.connect(self._on_turn_completed)
         self.bridge.turn_failed.connect(self._on_turn_failed)
 
+    def set_chat_open(self, open_flag: bool) -> None:
+        """Membuka atau menutup panel chat + input suara langsung dari widget melayang."""
+        self._chat_open = open_flag
+        if open_flag:
+            self._reset_timer.stop()
+            self.set_visual_state(self._state, self._toast_text)
+            self.chat_input.setFocus()
+        else:
+            next_state = (
+                self._state
+                if (self.listener.is_recording or self.bridge.is_busy)
+                else WidgetState.IDLE
+            )
+            self.set_visual_state(next_state, None)
+
+    def _append_chat(self, sender: str, text: str) -> None:
+        self._chat_entries.append((sender, text))
+        if len(self._chat_entries) > 60:
+            self._chat_entries = self._chat_entries[-60:]
+        blocks: list[str] = []
+        for role, msg in self._chat_entries:
+            safe = html.escape(msg).replace("\n", "<br>")
+            if role == "user":
+                blocks.append(
+                    f'<div style="margin:6px 0; text-align:right;">'
+                    f'<span style="background:#0284c7; color:#ffffff; padding:6px 10px; '
+                    f'border-radius:10px; display:inline-block;">{safe}</span></div>'
+                )
+            else:
+                blocks.append(
+                    f'<div style="margin:6px 0; text-align:left;">'
+                    f'<span style="background:#1e293b; color:#e2e8f0; padding:6px 10px; '
+                    f'border-radius:10px; display:inline-block;"><b>mozza1:</b> {safe}</span></div>'
+                )
+        self.chat_view.setHtml("".join(blocks))
+        sb = self.chat_view.verticalScrollBar()
+        if sb is not None:
+            sb.setValue(sb.maximum())
+
     def set_visual_state(self, state: WidgetState, message: str | None = None) -> None:
-        """Mengubah tampilan warna, ukuran (56x56 idle -> bar aktif), dan toast widget."""
+        """Mengubah warna, ukuran (56x56 idle -> bar/chat panel), dan tombol aksi widget."""
         self._state = state
         spec = STATE_VISUALS[state]
         self._toast_text = message or spec.label
 
-        if state == WidgetState.IDLE:
+        if self._chat_open:
+            self.setFixedSize(self.CHAT_SIZE)
+            self.toast_label.setText(self._toast_text)
+            self.toast_label.show()
+            self.btn_wake_toggle.show()
+            self.btn_collapse.show()
+            self.chat_view.show()
+            self.btn_mic.show()
+            self.chat_input.show()
+            self.btn_send.show()
+            if state == WidgetState.CONFIRMING:
+                self.btn_approve.show()
+                self.btn_cancel.show()
+            else:
+                self.btn_approve.hide()
+                self.btn_cancel.hide()
+            if state in {WidgetState.LISTENING, WidgetState.THINKING}:
+                self._anim_timer.start()
+            else:
+                self._anim_timer.stop()
+        elif state == WidgetState.IDLE:
             self.setFixedSize(self.IDLE_SIZE)
             self.toast_label.hide()
+            self.btn_wake_toggle.hide()
+            self.btn_collapse.hide()
+            self.chat_view.hide()
+            self.btn_mic.hide()
+            self.chat_input.hide()
+            self.btn_send.hide()
             self.btn_approve.hide()
             self.btn_cancel.hide()
             self._anim_timer.stop()
@@ -297,6 +470,12 @@ class FloatingVoiceWidget(QWidget):
             self.setFixedSize(self.CONFIRM_SIZE)
             self.toast_label.setText(self._toast_text)
             self.toast_label.show()
+            self.btn_wake_toggle.hide()
+            self.btn_collapse.hide()
+            self.chat_view.hide()
+            self.btn_mic.hide()
+            self.chat_input.hide()
+            self.btn_send.hide()
             self.btn_approve.show()
             self.btn_cancel.show()
             self._anim_timer.stop()
@@ -304,6 +483,12 @@ class FloatingVoiceWidget(QWidget):
             self.setFixedSize(self.ACTIVE_SIZE)
             self.toast_label.setText(self._toast_text)
             self.toast_label.show()
+            self.btn_wake_toggle.hide()
+            self.btn_collapse.hide()
+            self.chat_view.hide()
+            self.btn_mic.hide()
+            self.chat_input.hide()
+            self.btn_send.hide()
             self.btn_approve.hide()
             self.btn_cancel.hide()
             if state in {WidgetState.LISTENING, WidgetState.THINKING}:
@@ -311,6 +496,7 @@ class FloatingVoiceWidget(QWidget):
             else:
                 self._anim_timer.stop()
 
+        self.btn_mic.setText("Stop" if state == WidgetState.LISTENING else "Mic")
         self.orb_label.setStyleSheet(
             f"background-color: {spec.primary_color}; color: #ffffff; "
             f"border: 2px solid {spec.border_color}; border-radius: 18px; "
@@ -320,7 +506,7 @@ class FloatingVoiceWidget(QWidget):
         self.update()
 
     def _apply_window_mask(self) -> None:
-        if self._state == WidgetState.IDLE:
+        if not self._chat_open and self._state == WidgetState.IDLE:
             self.setMask(QRegion(self.rect(), QRegion.RegionType.Ellipse))
         else:
             path = QPainterPath()
@@ -335,11 +521,10 @@ class FloatingVoiceWidget(QWidget):
         bg = QColor("#0b101b")
         painter.setBrush(bg)
         painter.setPen(QPen(QColor(spec.border_color), 2))
-        radius = 28 if self._state == WidgetState.IDLE else 18
+        radius = 28 if (not self._chat_open and self._state == WidgetState.IDLE) else 18
         painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), radius, radius)
 
-        # Waveform mini saat Listening
-        if self._state == WidgetState.LISTENING:
+        if self._state == WidgetState.LISTENING and not self._chat_open:
             bar_x = self.width() - 48
             mid_y = self.height() // 2
             painter.setPen(Qt.PenStyle.NoPen)
@@ -365,13 +550,33 @@ class FloatingVoiceWidget(QWidget):
             self.orb_label.setText("M")
             self.set_visual_state(WidgetState.IDLE)
 
+    def _send_text_from_input(self) -> None:
+        text = self.chat_input.text().strip()
+        if not text or self.bridge.is_busy:
+            return
+        self.chat_input.clear()
+        self._reset_timer.stop()
+        self._append_chat("user", text)
+        self.set_visual_state(WidgetState.THINKING, "Gemini sedang berpikir...")
+        self.bridge.submit_text(text)
+
+    def _on_wake_word_triggered(self) -> None:
+        """Dipanggil saat kata pemicu (misal 'Mozza') terdeteksi di latar belakang."""
+        if self.bridge.is_busy or self.listener.is_recording or self.listener.paused:
+            return
+        self._reset_timer.stop()
+        started = self.listener.start_recording()
+        if started:
+            self.set_visual_state(WidgetState.LISTENING, "Ya Bos? Silakan bicara...")
+
     def toggle_voice_capture(self) -> None:
         self._reset_timer.stop()
         if self.bridge.is_busy:
             return
         if self.listener.paused:
             self.set_visual_state(WidgetState.EXECUTING, "Listener sedang di-pause.")
-            self._reset_timer.start(2000)
+            if not self._chat_open:
+                self._reset_timer.start(2000)
             return
         if self.listener.is_recording:
             self.listener.stop_recording()
@@ -386,15 +591,19 @@ class FloatingVoiceWidget(QWidget):
 
     def _on_audio_captured(self, result: VoiceCaptureResult) -> None:
         if result.transcript:
+            self._append_chat("user", result.transcript)
             self.set_visual_state(WidgetState.THINKING, f"\"{result.transcript[:45]}\"")
             self.bridge.submit_text(result.transcript)
         else:
+            self._append_chat("user", f"[Perintah suara {result.duration_sec}s]")
             self.set_visual_state(WidgetState.THINKING, "Mengirim suara ke Gemini...")
             self.bridge.submit_audio(result.wav_bytes)
 
     def _on_audio_error(self, msg: str) -> None:
+        self._append_chat("mozza1", f"Info suara: {msg}")
         self.set_visual_state(WidgetState.EXECUTING, msg[:80])
-        self._reset_timer.start(3000)
+        if not self._chat_open:
+            self._reset_timer.start(3000)
 
     def _on_bridge_status(self, state_str: str, toast: str) -> None:
         try:
@@ -406,6 +615,7 @@ class FloatingVoiceWidget(QWidget):
     def _on_confirmation_requested(self, title: str, details: dict[str, Any]) -> None:
         summary = details.get("folder") or details.get("script_path") or details.get("action") or ""
         msg = f"{title}" + (f" ({summary})" if summary else "")
+        self._append_chat("mozza1", f"Konfirmasi diperlukan: {msg}")
         self.set_visual_state(WidgetState.CONFIRMING, msg[:95])
 
     def _handle_confirmation(self, approved: bool) -> None:
@@ -416,16 +626,30 @@ class FloatingVoiceWidget(QWidget):
         self.bridge.resolve_confirmation(approved)
 
     def _on_turn_completed(self, reply: str, calls: list[Any]) -> None:
-        del calls
+        tool_note = ""
+        if calls:
+            names = ", ".join(str(c.get("name", "")) for c in calls if c.get("name"))
+            if names:
+                tool_note = f"[{names}] "
+        self._append_chat("mozza1", f"{tool_note}{reply}")
         self.orb_label.setText("M")
         self.set_visual_state(WidgetState.EXECUTING, reply[:110])
         self.tts.speak(reply)
-        self._reset_timer.start(4500)
+        if not self._chat_open:
+            self._reset_timer.start(4500)
 
     def _on_turn_failed(self, err: str) -> None:
+        self._append_chat("mozza1", f"Error: {err}")
         self.orb_label.setText("!")
         self.set_visual_state(WidgetState.EXECUTING, f"Error: {err[:90]}")
-        self._reset_timer.start(4500)
+        if not self._chat_open:
+            self._reset_timer.start(4500)
+
+    def _toggle_wake_word(self, checked: bool) -> None:
+        self.settings.enable_wake_word = checked
+        self.listener.set_wake_word_enabled(checked)
+        if hasattr(self, "btn_wake_toggle") and self.btn_wake_toggle.isChecked() != checked:
+            self.btn_wake_toggle.setChecked(checked)
 
     def _toggle_pause_listener(self, checked: bool) -> None:
         self.listener.set_paused(checked)
@@ -433,19 +657,8 @@ class FloatingVoiceWidget(QWidget):
             WidgetState.IDLE if not checked else WidgetState.EXECUTING,
             "Listener di-pause" if checked else None,
         )
-        if checked:
+        if checked and not self._chat_open:
             self._reset_timer.start(1800)
-
-    def _prompt_text_command(self) -> None:
-        text, ok = QInputDialog.getText(
-            self,
-            "mozza1 — Perintah Cepat",
-            "Ketik perintah untuk Gemini:",
-        )
-        if ok and text.strip():
-            self._reset_timer.stop()
-            self.set_visual_state(WidgetState.THINKING, "Memproses perintah...")
-            self.bridge.submit_text(text.strip())
 
     def _open_main_window(self) -> None:
         if self._main_dialog is None:
@@ -466,12 +679,13 @@ class FloatingVoiceWidget(QWidget):
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
             if self.isVisible():
-                self.hide()
+                self.set_chat_open(not self._chat_open)
             else:
                 self.show()
                 self.raise_()
 
     def _quit_app(self) -> None:
+        self.listener.stop_wake_word_listener()
         self.listener.stop_hotkey_listener()
         self.tts.stop()
         QApplication.quit()
@@ -497,6 +711,7 @@ class FloatingVoiceWidget(QWidget):
                 save_widget_position(pos.x(), pos.y())
                 self.settings.widget_last_pos = (pos.x(), pos.y())
             else:
-                self.toggle_voice_capture()
+                # Klik kiri pada orb/header membuka atau menutup panel Chat + Mic
+                self.set_chat_open(not self._chat_open)
             self._drag_origin = None
             self._drag_moved = False

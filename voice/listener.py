@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import subprocess
+import sys
 import threading
 import time
 import wave
@@ -76,8 +78,20 @@ def format_pynput_hotkey(hotkey: str) -> str:
     return "+".join(mapped)
 
 
+def matches_wake_word(text: str, wake_word: str = "mozza") -> bool:
+    """Memeriksa apakah teks mengandung kata pemicu (misal 'mozza', 'halo mozza', 'mosa')."""
+    clean_text = text.strip().lower()
+    clean_wake = wake_word.strip().lower()
+    if not clean_text or not clean_wake:
+        return False
+    aliases = {clean_wake, f"halo {clean_wake}", f"hei {clean_wake}", f"hey {clean_wake}", f"ok {clean_wake}"}
+    if clean_wake == "mozza":
+        aliases.update({"mosa", "moza", "mozza1"})
+    return any(alias in clean_text for alias in aliases)
+
+
 class VoiceListener:
-    """Manajer perekaman suara mikrofon dengan VAD silence timeout & global hotkey."""
+    """Manajer perekaman suara mikrofon dengan VAD silence timeout, global hotkey, & wake word."""
 
     def __init__(
         self,
@@ -86,8 +100,10 @@ class VoiceListener:
         silence_timeout_sec: float = 1.5,
         stt_mode: str = "gemini_audio",
         rms_threshold: float = DEFAULT_RMS_THRESHOLD,
-        wake_word: str = "",
+        wake_word: str = "mozza",
+        enable_wake_word: bool = False,
         on_hotkey: Callable[[], None] | None = None,
+        on_wake_word: Callable[[], None] | None = None,
         on_level: Callable[[float], None] | None = None,
         on_captured: Callable[[VoiceCaptureResult], None] | None = None,
         on_error: Callable[[str], None] | None = None,
@@ -97,7 +113,9 @@ class VoiceListener:
         self.stt_mode = stt_mode
         self.rms_threshold = rms_threshold
         self.wake_word = wake_word.strip().lower()
+        self.enable_wake_word = enable_wake_word
         self.on_hotkey = on_hotkey
+        self.on_wake_word = on_wake_word
         self.on_level = on_level
         self.on_captured = on_captured
         self.on_error = on_error
@@ -108,6 +126,9 @@ class VoiceListener:
         self._rec_thread: threading.Thread | None = None
         self._hotkey_listener: object | None = None
         self._whisper_model: object | None = None
+        self._wake_stop_event = threading.Event()
+        self._wake_thread: threading.Thread | None = None
+        self._wake_proc: subprocess.Popen[str] | None = None
 
     @property
     def is_recording(self) -> bool:
@@ -117,6 +138,105 @@ class VoiceListener:
         self.paused = paused
         if paused and self._recording:
             self.stop_recording()
+
+    def set_wake_word_enabled(self, enabled: bool) -> None:
+        self.enable_wake_word = enabled
+        if enabled:
+            self.start_wake_word_listener()
+        else:
+            self.stop_wake_word_listener()
+
+    def start_wake_word_listener(self) -> bool:
+        """Menjalankan pendengar kata pemicu (wake word) di latar belakang tanpa memicu Gemini sebelum dipanggil."""
+        if not self.enable_wake_word or not self.wake_word or self.on_wake_word is None:
+            return False
+        if self._wake_thread is not None and self._wake_thread.is_alive():
+            return True
+        if sys.platform != "win32" and WhisperModel is None:
+            return False
+
+        self._wake_stop_event.clear()
+        self._wake_thread = threading.Thread(target=self._wake_word_loop, daemon=True)
+        self._wake_thread.start()
+        return True
+
+    def stop_wake_word_listener(self) -> None:
+        self._wake_stop_event.set()
+        if self._wake_proc is not None:
+            try:
+                self._wake_proc.terminate()
+            except Exception:
+                pass
+            self._wake_proc = None
+
+    def _wake_word_loop(self) -> None:
+        if sys.platform == "win32":
+            self._windows_wake_word_loop()
+        elif WhisperModel is not None and sd is not None:
+            self._whisper_wake_word_loop()
+
+    def _windows_wake_word_loop(self) -> None:
+        safe_word = self.wake_word.replace('"', "").replace("'", "")
+        phrases = f'"{safe_word}", "halo {safe_word}", "hei {safe_word}", "hey {safe_word}", "ok {safe_word}"'
+        ps_script = f"""
+Add-Type -AssemblyName System.Speech
+$rec = New-Object System.Speech.Recognition.SpeechRecognitionEngine
+$rec.SetInputToDefaultAudioDevice()
+$choices = New-Object System.Speech.Recognition.Choices(@({phrases}))
+$gb = New-Object System.Speech.Recognition.GrammarBuilder($choices)
+$grammar = New-Object System.Speech.Recognition.Grammar($gb)
+$rec.LoadGrammar($grammar)
+while ($true) {{
+  $res = $rec.Recognize()
+  if ($res -and $res.Confidence -ge 0.45) {{
+    Write-Output "WAKE:$($res.Text)"
+    [Console]::Out.Flush()
+  }}
+}}
+"""
+        try:
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            self._wake_proc = subprocess.Popen(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                creationflags=creation_flags,
+            )
+            assert self._wake_proc.stdout is not None
+            for line in self._wake_proc.stdout:
+                if self._wake_stop_event.is_set():
+                    break
+                if line.strip().startswith("WAKE:") and not self.paused and not self._recording:
+                    if self.on_wake_word is not None:
+                        self.on_wake_word()
+                    time.sleep(2.0)
+        except Exception:
+            pass
+        finally:
+            self.stop_wake_word_listener()
+
+    def _whisper_wake_word_loop(self) -> None:
+        while not self._wake_stop_event.is_set():
+            if self.paused or self._recording:
+                time.sleep(0.3)
+                continue
+            try:
+                frames = int(SAMPLE_RATE * 2.0)
+                rec = sd.rec(frames, samplerate=SAMPLE_RATE, channels=CHANNELS, dtype="int16")
+                sd.wait()
+                if self._wake_stop_event.is_set() or self.paused or self._recording:
+                    continue
+                if compute_rms(rec) < self.rms_threshold:
+                    continue
+                wav_bytes = pcm16_to_wav_bytes(rec, SAMPLE_RATE)
+                transcript = self.transcribe_locally(wav_bytes)
+                if transcript and matches_wake_word(transcript, self.wake_word):
+                    if self.on_wake_word is not None:
+                        self.on_wake_word()
+                    time.sleep(2.0)
+            except Exception:
+                time.sleep(1.0)
 
     def start_hotkey_listener(self) -> bool:
         """Memulai global hotkey listener (misal Ctrl+Space) di background."""

@@ -28,7 +28,13 @@ from tools.media_control import play_track
 from ui.floating_widget import FloatingVoiceWidget
 from ui.worker_bridge import WorkerBridge
 from voice.feedback import WidgetState
-from voice.listener import VoiceListener, compute_rms, format_pynput_hotkey, pcm16_to_wav_bytes
+from voice.listener import (
+    VoiceListener,
+    compute_rms,
+    format_pynput_hotkey,
+    matches_wake_word,
+    pcm16_to_wav_bytes,
+)
 
 _APP = QApplication.instance() or QApplication(sys.argv)
 
@@ -98,6 +104,10 @@ class TestMozza1CoreAndVoice(unittest.TestCase):
         listener = VoiceListener(hotkey="ctrl+space", silence_timeout_sec=1.5)
         listener.set_paused(True)
         self.assertFalse(listener.start_recording())
+
+        self.assertTrue(matches_wake_word("halo mozza cek ram", "mozza"))
+        self.assertTrue(matches_wake_word("hey mosa", "mozza"))
+        self.assertFalse(matches_wake_word("selamat pagi", "mozza"))
 
     def test_media_and_power_dry_run_and_security(self) -> None:
         track = play_track("Mahalini Sial", dry_run=True)
@@ -223,6 +233,59 @@ class TestFloatingWidgetAndBridge(unittest.TestCase):
                 deadline_iters += 1
 
             self.assertEqual(completed, ["Aksi lock PC dibatalkan."])
+            widget.listener.stop_wake_word_listener()
+            widget.listener.stop_hotkey_listener()
+            widget.tts.stop()
+            widget.close()
+
+    def test_chat_panel_expand_send_and_collapse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = SafetyConfig(
+                allowed_folders=[Path(tmp)],
+                allowed_scripts_dir=PROJECT_ROOT / "scripts",
+                dry_run=True,
+            )
+            reg = ToolRegistry(cfg)
+            client = FakeClient([_text_response("Halo Bos, sistem aman dan siap!")])
+            agent = MozzaAgent(reg, client=client, log_file=Path(tmp) / "automation.log")
+            bridge = WorkerBridge(agent)
+            settings = load_settings(dry_run=True)
+            settings.enable_tts_feedback = False
+            settings.enable_wake_word = False
+
+            widget = FloatingVoiceWidget(settings=settings, bridge=bridge, log_path=Path(tmp) / "automation.log")
+            self.assertFalse(widget.is_chat_open)
+            self.assertEqual(widget.size().width(), 56)
+
+            # Klik orb -> buka panel chat + mic + input
+            widget.set_chat_open(True)
+            self.assertTrue(widget.is_chat_open)
+            self.assertEqual(widget.size().width(), 368)
+            self.assertFalse(widget.chat_input.isHidden())
+            self.assertFalse(widget.btn_mic.isHidden())
+            self.assertFalse(widget.btn_wake_toggle.isHidden())
+
+            # Kirim pesan teks dari chat_input
+            completed: list[str] = []
+            bridge.turn_completed.connect(lambda reply, _: completed.append(reply))
+            widget.chat_input.setText("Cek status PC")
+            widget._send_text_from_input()
+
+            iters = 0
+            while not completed and iters < 100:
+                _APP.processEvents()
+                bridge._active_worker.wait(20)  # type: ignore[union-attr]
+                iters += 1
+
+            self.assertEqual(completed, ["Halo Bos, sistem aman dan siap!"])
+            self.assertIn("Halo Bos, sistem aman dan siap!", widget.chat_view.toPlainText())
+
+            # Perkecil kembali ke orb 56x56
+            widget.set_chat_open(False)
+            self.assertFalse(widget.is_chat_open)
+            self.assertEqual(widget.size().width(), 56)
+
+            widget.listener.stop_wake_word_listener()
             widget.listener.stop_hotkey_listener()
             widget.tts.stop()
             widget.close()

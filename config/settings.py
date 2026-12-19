@@ -17,6 +17,8 @@ WIDGET_LAST_POS: tuple[int, int] = (40, 40)
 VOICE_HOTKEY: str = "ctrl+space"
 VOICE_SILENCE_TIMEOUT_SEC: float = 1.5
 ENABLE_TTS_FEEDBACK: bool = True
+ENABLE_WAKE_WORD: bool = True
+DEFAULT_WAKE_WORD: str = "mozza"
 DEFAULT_GEMINI_MODEL: str = "gemini-4-hydrogen"
 
 
@@ -74,6 +76,7 @@ class MozzaSettings:
     voice_silence_timeout_sec: float
     voice_stt_mode: str  # "gemini_audio" | "faster_whisper"
     enable_tts_feedback: bool
+    enable_wake_word: bool
     wake_word: str
     dry_run: bool = False
 
@@ -97,6 +100,7 @@ def load_settings(*, dry_run: bool = False, model_override: str | None = None) -
         enable_tts_feedback=_parse_bool(
             os.getenv("ENABLE_TTS_FEEDBACK"), ENABLE_TTS_FEEDBACK
         ),
-        wake_word=os.getenv("WAKE_WORD", "").strip(),
+        enable_wake_word=_parse_bool(os.getenv("ENABLE_WAKE_WORD"), ENABLE_WAKE_WORD),
+        wake_word=os.getenv("WAKE_WORD", DEFAULT_WAKE_WORD).strip() or DEFAULT_WAKE_WORD,
         dry_run=dry_run,
     )
