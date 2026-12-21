@@ -731,6 +731,7 @@ class TestGeminiSpeedAndQwenParity(unittest.TestCase):
         with (
             patch("tools.media_control.urllib.request.urlopen", return_value=FakeResp(fake_html)),
             patch("tools.media_control.webbrowser.open", side_effect=lambda u: (opened_urls.append(u), True)[1]),
+            patch("tools.media_control._ensure_youtube_playing_windows") as mock_ensure,
         ):
             res = play_track("Tulus Hati-Hati di Jalan", dry_run=False)
         self.assertEqual(res["status"], "success")
@@ -738,6 +739,7 @@ class TestGeminiSpeedAndQwenParity(unittest.TestCase):
         self.assertEqual(res["url"], "https://www.youtube.com/watch?v=dQw4w9WgXcQ&autoplay=1")
         self.assertEqual(opened_urls, ["https://www.youtube.com/watch?v=dQw4w9WgXcQ&autoplay=1"])
         self.assertIn("Tulus - Hati-Hati di Jalan", res["message"])
+        mock_ensure.assert_called_once()
 
     def test_edge_tts_female_voice_subprocess(self) -> None:
         from unittest.mock import patch
@@ -776,6 +778,70 @@ class TestGeminiSpeedAndQwenParity(unittest.TestCase):
         self.assertIn("edge_tts", cmds[0])
         self.assertIn("id-ID-GadisNeural", cmds[0])
         mock_play.assert_called_once()
+
+    def test_interrupted_tts_never_triggers_fallback_voice(self) -> None:
+        import threading
+        import time
+        from unittest.mock import patch
+
+        from voice.feedback import TtsSpeaker
+
+        started = threading.Event()
+        release = threading.Event()
+        fallback_calls: list[str] = []
+
+        class BlockingProc:
+            def poll(self) -> int | None:
+                return None if not release.is_set() else 0
+
+            def wait(self, timeout: float | None = None) -> int:
+                started.set()
+                release.wait(timeout=1.0)
+                return -1
+
+            def terminate(self) -> None:
+                release.set()
+
+            def kill(self) -> None:
+                release.set()
+
+        call_num = 0
+
+        def fake_popen(cmd: list[str], **kw: object) -> object:
+            nonlocal call_num
+            call_num += 1
+            if call_num == 1:
+                return BlockingProc()
+            if "--write-media" in cmd:
+                Path(cmd[cmd.index("--write-media") + 1]).write_bytes(b"ID3ok")
+
+            class DoneProc:
+                def poll(self) -> int:
+                    return 0
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return 0
+
+                def terminate(self) -> None:
+                    pass
+
+                def kill(self) -> None:
+                    pass
+
+            return DoneProc()
+
+        tts = TtsSpeaker(enabled=True, popen_fn=fake_popen)
+        with (
+            patch.object(tts, "_play_mp3_file", return_value=True),
+            patch("voice.feedback._speak_pyttsx3_once", side_effect=lambda t: (fallback_calls.append(t), True)[1]),
+        ):
+            tts.speak("Suara pertama")
+            self.assertTrue(started.wait(timeout=1.5))
+            tts.speak("Suara kedua")
+            time.sleep(0.15)
+            tts.stop()
+
+        self.assertEqual(fallback_calls, [])
 
     def test_browser_vision_html_ddg_inspect_and_control(self) -> None:
         from core.ollama_brain import build_ollama_tools_schema

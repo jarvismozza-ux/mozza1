@@ -53,6 +53,100 @@ def _resolve_youtube_watch_url(search_url: str, timeout: float = 6.0) -> tuple[s
         return (None, None)
 
 
+_PS_ENSURE_YT_PLAY = r"""
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+public class MozzaYtHelper {
+  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+  [DllImport("user32.dll")] public static extern int GetWindowTextLength(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  public static IntPtr FindBrowser() {
+    var browsers = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "chrome", "msedge", "firefox", "brave", "opera" };
+    IntPtr found = IntPtr.Zero;
+    EnumWindows((hWnd, lParam) => {
+      if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return true;
+      if (GetWindowTextLength(hWnd) <= 0) return true;
+      uint pid = 0; GetWindowThreadProcessId(hWnd, out pid);
+      try {
+        string pn = Process.GetProcessById((int)pid).ProcessName;
+        if (browsers.Contains(pn)) { found = hWnd; return false; }
+      } catch {}
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+}
+'@
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+
+$hwnd = [MozzaYtHelper]::FindBrowser()
+if ($hwnd -eq [IntPtr]::Zero) { exit 0 }
+[void][MozzaYtHelper]::ShowWindow($hwnd, 9)
+[void][MozzaYtHelper]::SetForegroundWindow($hwnd)
+
+$cond = New-Object System.Windows.Automation.PropertyCondition(
+  [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+  [System.Windows.Automation.ControlType]::Button
+)
+
+for ($attempt = 0; $attempt -lt 3; $attempt++) {
+  Start-Sleep -Milliseconds 1100
+  try {
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+    $btns = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+    $sawPause = $false
+    for ($i = 0; $i -lt $btns.Count; $i++) {
+      $b = $btns.Item($i)
+      $nm = ($b.Current.Name + "").Trim()
+      if ($nm -match '^(Pause|Jeda)\b') {
+        $sawPause = $true
+        break
+      }
+      if ($nm -match '^(Play|Putar)\b' -and $nm -notmatch 'playlist|mix|next|berikutnya|autoplay|putar otomatis') {
+        $ip = $null
+        if ($b.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$ip)) {
+          $ip.Invoke()
+          exit 0
+        }
+      }
+    }
+    if ($sawPause) { exit 0 }
+  } catch {}
+}
+""".strip()
+
+
+def _ensure_youtube_playing_windows() -> None:
+    """Jika browser memblokir autoplay YouTube, klik tombol Play/Putar secara otomatis."""
+    if platform.system() != "Windows":
+        return
+    try:
+        import base64
+
+        encoded = base64.b64encode(_PS_ENSURE_YT_PLAY.encode("utf-16le")).decode("ascii")
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+            capture_output=True,
+            timeout=6.0,
+            creationflags=creation_flags,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
 def play_track(query: str, platform_name: str = "youtube", *, dry_run: bool = False) -> dict[str, Any]:
     """Memutar lagu atau musik berdasarkan judul/artis langsung di YouTube (autoplay) atau Spotify.
 
@@ -94,6 +188,8 @@ def play_track(query: str, platform_name: str = "youtube", *, dry_run: bool = Fa
             autoplay = True
 
     opened = webbrowser.open(url)
+    if opened and plat == "youtube" and autoplay:
+        _ensure_youtube_playing_windows()
     display_name = resolved_title or clean_query
     payload: dict[str, Any] = {
         "status": "success" if opened else "warning",

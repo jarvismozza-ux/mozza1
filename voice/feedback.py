@@ -34,10 +34,34 @@ _WIN_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s,;]+")
 _MD_RE = re.compile(r"[*_`#>~]+")
 
 _PS_PLAY_MP3 = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$file = $env:MOZZA_TTS_FILE
+if (-not $file -or -not (Test-Path $file)) { exit 1 }
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public class MozzaMci {
+  [DllImport("winmm.dll", CharSet = CharSet.Unicode)]
+  public static extern int mciSendString(string command, StringBuilder ret, int retLen, IntPtr hwnd);
+}
+'@
+
+$alias = "mozzatts"
+[void][MozzaMci]::mciSendString("close $alias", $null, 0, [IntPtr]::Zero)
+$rc = [MozzaMci]::mciSendString("open `"$file`" type mpegvideo alias $alias", $null, 0, [IntPtr]::Zero)
+if ($rc -eq 0) {
+  [void][MozzaMci]::mciSendString("setaudio $alias volume to 1000", $null, 0, [IntPtr]::Zero)
+  $playRc = [MozzaMci]::mciSendString("play $alias wait", $null, 0, [IntPtr]::Zero)
+  [void][MozzaMci]::mciSendString("close $alias", $null, 0, [IntPtr]::Zero)
+  if ($playRc -eq 0) { exit 0 }
+}
+
 Add-Type -AssemblyName PresentationCore
 $p = New-Object System.Windows.Media.MediaPlayer
 $p.Volume = 1.0
-$p.Open([Uri]::new($env:MOZZA_TTS_FILE))
+$p.Open([Uri]::new($file))
 $sw = [Diagnostics.Stopwatch]::StartNew()
 while (-not $p.NaturalDuration.HasTimeSpan -and $sw.ElapsedMilliseconds -lt 4000) { Start-Sleep -Milliseconds 50 }
 if (-not $p.NaturalDuration.HasTimeSpan) { $p.Close(); exit 1 }
@@ -46,6 +70,7 @@ $p.Play()
 Start-Sleep -Milliseconds $durMs
 $p.Stop()
 $p.Close()
+exit 0
 """.strip()
 
 
@@ -312,6 +337,7 @@ class TtsSpeaker:
         self.last_error: str | None = None
         self._queue: queue.Queue[str | None] = queue.Queue()
         self._stop_event = threading.Event()
+        self._interrupted_event = threading.Event()
         self._proc_lock = threading.Lock()
         self._active_proc: subprocess.Popen[bytes] | None = None
         self._worker: threading.Thread | None = None
@@ -345,6 +371,8 @@ class TtsSpeaker:
         with self._proc_lock:
             proc = self._active_proc
             self._active_proc = None
+            if proc is not None:
+                self._interrupted_event.set()
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
@@ -374,7 +402,7 @@ class TtsSpeaker:
                 creationflags=creationflags,
             )
             with self._proc_lock:
-                if self._stop_event.is_set():
+                if self._stop_event.is_set() or self._interrupted_event.is_set():
                     proc.kill()
                     return -1
                 self._active_proc = proc
@@ -437,7 +465,7 @@ class TtsSpeaker:
                 ],
                 timeout=12.0,
             )
-            if rc != 0 or self._stop_event.is_set():
+            if rc != 0 or self._stop_event.is_set() or self._interrupted_event.is_set():
                 return False
             if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) <= 0:
                 return False
@@ -460,13 +488,19 @@ class TtsSpeaker:
                     break
                 if not self.enabled:
                     continue
+                self._interrupted_event.clear()
                 try:
                     ok = False
                     if self._speak_fn is not None:
                         ok = bool(self._speak_fn(text))
                     else:
                         ok = self._speak_edge_neural(text)
-                        if not ok and not self._stop_event.is_set() and self.enabled:
+                        if (
+                            not ok
+                            and not self._stop_event.is_set()
+                            and not self._interrupted_event.is_set()
+                            and self.enabled
+                        ):
                             if sys.platform == "win32" and self._win_tts is not None:
                                 ok = self._win_tts.speak(text)
                                 if not ok:
