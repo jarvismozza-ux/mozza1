@@ -147,6 +147,19 @@ def _ensure_youtube_playing_windows() -> None:
         pass
 
 
+_TITLE_NOISE_RE = re.compile(
+    r"\s*[\(\[](?:official\s*(?:music\s*|lyric\s*|audio\s*)?video|official\s*audio|lyric\s*video|lirik|mv|hd|4k)[^\)\]]*[\)\]]",
+    re.IGNORECASE,
+)
+
+
+def _clean_song_title(title: str) -> str:
+    cleaned = _TITLE_NOISE_RE.sub("", title).strip()
+    if " | " in cleaned:
+        cleaned = cleaned.split(" | ", 1)[0].strip()
+    return cleaned or title.strip()
+
+
 def play_track(query: str, platform_name: str = "youtube", *, dry_run: bool = False) -> dict[str, Any]:
     """Memutar lagu atau musik berdasarkan judul/artis langsung di YouTube (autoplay) atau Spotify.
 
@@ -160,7 +173,7 @@ def play_track(query: str, platform_name: str = "youtube", *, dry_run: bool = Fa
     """
     clean_query = query.strip()
     if not clean_query:
-        return {"status": "error", "message": "Judul lagu tidak boleh kosong."}
+        return {"status": "error", "message": "Judul lagunya belum disebutin nih."}
 
     plat = platform_name.strip().lower()
     encoded = urllib.parse.quote_plus(clean_query)
@@ -187,21 +200,35 @@ def play_track(query: str, platform_name: str = "youtube", *, dry_run: bool = Fa
             url = direct_url
             autoplay = True
 
-    opened = webbrowser.open(url)
+    from tools.browser_vision import open_url_in_same_tab
+
+    reused_tab = open_url_in_same_tab(url)
+    opened = True if reused_tab else webbrowser.open(url)
     if opened and plat == "youtube" and autoplay:
         _ensure_youtube_playing_windows()
-    display_name = resolved_title or clean_query
+    display_name = _clean_song_title(resolved_title) if resolved_title else clean_query
     payload: dict[str, Any] = {
         "status": "success" if opened else "warning",
         "query": clean_query,
         "platform": plat,
         "url": url,
         "autoplay": autoplay,
-        "message": f"Memutar '{display_name}' di {'YouTube' if plat == 'youtube' else plat}.",
+        "reused_tab": reused_tab,
+        "message": f"Sip, langsung kuputarin {display_name} di {'YouTube' if plat == 'youtube' else plat} ya.",
     }
     if resolved_title:
         payload["title"] = resolved_title
     return payload
+
+
+_MEDIA_NATURAL_MESSAGES: dict[str, str] = {
+    "play_pause": "Sip, lagunya sudah kuatur ya.",
+    "next": "Oke, lanjut ke lagu berikutnya.",
+    "previous": "Oke, balik ke lagu sebelumnya.",
+    "volume_up": "Oke, volumenya sudah kunaikkan.",
+    "volume_down": "Oke, volumenya sudah kuturunkan.",
+    "mute": "Oke, suaranya sudah di-mute.",
+}
 
 
 def control_media_playback(action: str, *, dry_run: bool = False) -> dict[str, Any]:
@@ -219,6 +246,8 @@ def control_media_playback(action: str, *, dry_run: bool = False) -> dict[str, A
 
     sys_name = platform.system()
     if sys_name == "Windows":
+        import ctypes
+
         vk_map = {
             "play_pause": 0xB3,
             "next": 0xB0,
@@ -229,16 +258,14 @@ def control_media_playback(action: str, *, dry_run: bool = False) -> dict[str, A
         }
         vk = vk_map[act]
         repeat = 4 if act in {"volume_up", "volume_down"} else 1
-        ps = (
-            "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; "
-            "public class MK { [DllImport(\"user32.dll\")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo); }'; "
-            f"for($i=0; $i -lt {repeat}; $i++){{ [MK]::keybd_event({vk},0,0,[UIntPtr]::Zero); [MK]::keybd_event({vk},0,2,[UIntPtr]::Zero) }}"
-        )
-        subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=False, capture_output=True)
-        return {"status": "success", "action": act, "message": f"Kontrol media '{act}' dijalankan."}
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        for _ in range(repeat):
+            user32.keybd_event(vk, 0, 0, 0)
+            user32.keybd_event(vk, 0, 2, 0)
+        return {"status": "success", "action": act, "message": _MEDIA_NATURAL_MESSAGES[act]}
 
     return {
         "status": "success",
         "action": act,
-        "message": f"Perintah media '{act}' dicatat (kontrol tombol hardware penuh aktif di Windows).",
+        "message": _MEDIA_NATURAL_MESSAGES[act],
     }

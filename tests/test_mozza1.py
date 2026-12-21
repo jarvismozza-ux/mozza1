@@ -952,11 +952,43 @@ class TestGeminiSpeedAndQwenParity(unittest.TestCase):
                 widget._on_anim_tick()
                 widget.grab()
 
+            # Buka chat lalu minimize kembali -> Orb 3D harus tergambar penuh di tengah 56x56
+            widget.set_chat_open(True)
+            widget.set_chat_open(False)
+            widget._on_anim_tick()
+            img = widget.grab().toImage()
+            center = img.pixelColor(28, 28)
+            self.assertGreater(center.blue(), 120)
+
             widget.listener.stop_wake_word_listener()
             widget.listener.stop_hotkey_listener()
             widget.tts.stop()
             widget.close()
             self.assertFalse(widget._anim_timer.isActive())
+
+    def test_same_tab_reuse_and_natural_media_control(self) -> None:
+        from unittest.mock import patch
+
+        from tools.media_control import _clean_song_title, control_media_playback
+        from tools.pc_control import open_url_impl
+
+        self.assertEqual(_clean_song_title("TULUS - Jatuh Suka (Official Lyric Video)"), "TULUS - Jatuh Suka")
+
+        # Saat open_url_in_same_tab mengembalikan True, webbrowser.open tidak dipanggil (tidak buat tab baru)
+        with (
+            patch("tools.browser_vision.open_url_in_same_tab", return_value=True) as mock_same,
+            patch("tools.pc_control.webbrowser.open") as mock_new_tab,
+        ):
+            res = open_url_impl("https://example.com", dry_run=False)
+        self.assertEqual(res["status"], "success")
+        self.assertTrue(res["reused_tab"])
+        mock_same.assert_called_once_with("https://example.com")
+        mock_new_tab.assert_not_called()
+
+        # Kontrol media mengembalikan kalimat natural Indonesia
+        media_res = control_media_playback("play_pause", dry_run=False)
+        self.assertEqual(media_res["status"], "success")
+        self.assertIn("lagu", media_res["message"].lower())
 
 
 if __name__ == "__main__":

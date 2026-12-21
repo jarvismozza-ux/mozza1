@@ -129,15 +129,21 @@ class AnimatedOrbWidget(QWidget):
     def paintEvent(self, event: Any) -> None:
         del event
         painter = QPainter(self)
+        self.paint_on_rect(painter, QRectF(self.rect()))
+
+    def paint_on_rect(self, painter: QPainter, rect: QRectF, *, hovered: bool | None = None) -> None:
+        """Menggambar Orb AI 3D lengkap ke dalam QRectF target (aman dipakai di widget utama saat minimized)."""
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        w = float(self.width())
-        h = float(self.height())
+        w = float(rect.width())
+        h = float(rect.height())
         size = min(w, h)
         if size <= 4.0:
             return
-        cx, cy = w * 0.5, h * 0.5
+        cx = float(rect.left()) + w * 0.5
+        cy = float(rect.top()) + h * 0.5
         r = size * 0.5
+        is_hovered = self._hovered if hovered is None else hovered
 
         c1_hex, c2_hex, core_hex = _ORB_PALETTES[self._state]
         c1 = QColor(c1_hex)
@@ -145,7 +151,12 @@ class AnimatedOrbWidget(QWidget):
         core_tint = QColor(core_hex)
 
         breath = 0.5 + 0.5 * math.sin(self._phase * 2.2)
-        hover_boost = 0.14 if self._hovered else 0.0
+        hover_boost = 0.14 if is_hovered else 0.0
+
+        # 0) Latar lingkaran gelap solid agar tidak ada artefak abu-abu DWM saat di-minimize
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#040812"))
+        painter.drawEllipse(QRectF(cx - r, cy - r, r * 2.0, r * 2.0))
 
         # 1) Halo luar bercahaya lembut
         halo = QRadialGradient(QPointF(cx, cy), r)
@@ -166,11 +177,11 @@ class AnimatedOrbWidget(QWidget):
         glass.setColorAt(0.85, QColor("#060b18"))
         glass.setColorAt(1.0, QColor("#02050d"))
         painter.setBrush(glass)
-        painter.setPen(QPen(QColor(c1.red(), c1.green(), c1.blue(), 195 if self._hovered else 155), max(1.2, size * 0.032)))
+        painter.setPen(QPen(QColor(c1.red(), c1.green(), c1.blue(), 195 if is_hovered else 155), max(1.2, size * 0.032)))
         painter.drawEllipse(QRectF(cx - ball_r, cy - ball_r, ball_r * 2.0, ball_r * 2.0))
 
         # 3) Dual rotating neon energy arcs
-        speed = 2.6 if self._state in {WidgetState.THINKING, WidgetState.LISTENING} else (1.5 if self._hovered else 0.9)
+        speed = 2.6 if self._state in {WidgetState.THINKING, WidgetState.LISTENING} else (1.5 if is_hovered else 0.9)
         angle_deg = (self._phase * speed * 57.2958) % 360.0
         arc_r = ball_r * 0.86
         arc_rect = QRectF(cx - arc_r, cy - arc_r, arc_r * 2.0, arc_r * 2.0)
@@ -726,7 +737,9 @@ class FloatingVoiceWidget(QWidget):
 
         if self._chat_open:
             self._root_layout.setContentsMargins(10, 10, 10, 10)
+            self._root_layout.setSpacing(8)
             self.orb_label.setFixedSize(38, 38)
+            self.orb_label.show()
             self.setFixedSize(self.CHAT_SIZE)
             self.toast_label.setText(self._toast_text)
             self.toast_label.show()
@@ -745,7 +758,8 @@ class FloatingVoiceWidget(QWidget):
                 self.btn_cancel.hide()
         elif state == WidgetState.IDLE:
             self._root_layout.setContentsMargins(0, 0, 0, 0)
-            self.orb_label.setFixedSize(self.IDLE_SIZE)
+            self._root_layout.setSpacing(0)
+            self.orb_label.hide()
             self.setFixedSize(self.IDLE_SIZE)
             self.toast_label.hide()
             self.brain_combo.hide()
@@ -759,7 +773,9 @@ class FloatingVoiceWidget(QWidget):
             self.btn_cancel.hide()
         elif state == WidgetState.CONFIRMING:
             self._root_layout.setContentsMargins(10, 10, 10, 10)
+            self._root_layout.setSpacing(8)
             self.orb_label.setFixedSize(38, 38)
+            self.orb_label.show()
             self.setFixedSize(self.CONFIRM_SIZE)
             self.toast_label.setText(self._toast_text)
             self.toast_label.show()
@@ -774,7 +790,9 @@ class FloatingVoiceWidget(QWidget):
             self.btn_cancel.show()
         else:
             self._root_layout.setContentsMargins(10, 10, 10, 10)
+            self._root_layout.setSpacing(8)
             self.orb_label.setFixedSize(38, 38)
+            self.orb_label.show()
             self.setFixedSize(self.ACTIVE_SIZE)
             self.toast_label.setText(self._toast_text)
             self.toast_label.show()
@@ -802,12 +820,29 @@ class FloatingVoiceWidget(QWidget):
             path.addRoundedRect(QRectF(self.rect()), 18.0, 18.0)
             self.setMask(QRegion(path.toFillPolygon().toPolygon()))
 
+    def enterEvent(self, event: Any) -> None:
+        self._widget_hovered = True
+        if not self._chat_open and self._state == WidgetState.IDLE:
+            self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: Any) -> None:
+        self._widget_hovered = False
+        if not self._chat_open and self._state == WidgetState.IDLE:
+            self.update()
+        super().leaveEvent(event)
+
     def paintEvent(self, event: Any) -> None:
         del event
-        if not self._chat_open and self._state == WidgetState.IDLE:
-            # Orb 3D mengisi seluruh lingkaran 56x56 secara penuh
-            return
         painter = QPainter(self)
+        if not self._chat_open and self._state == WidgetState.IDLE:
+            # Gambar Orb 3D langsung ke kanvas 56x56 agar tidak pernah terpotong layout saat minimized
+            self.orb_label.paint_on_rect(
+                painter,
+                QRectF(self.rect()),
+                hovered=getattr(self, "_widget_hovered", False),
+            )
+            return
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         spec = STATE_VISUALS[self._state]
         c1_hex, c2_hex, _core_hex = _ORB_PALETTES[self._state]
@@ -846,7 +881,7 @@ class FloatingVoiceWidget(QWidget):
         self._anim_phase = (self._anim_phase + 0.09) % (20.0 * math.pi)
         self._pulse_phase = (self._pulse_phase + 1) % 12
         self.orb_label.set_phase(self._anim_phase)
-        if self._state == WidgetState.LISTENING and not self._chat_open:
+        if not self._chat_open and self._state in {WidgetState.IDLE, WidgetState.LISTENING}:
             self.update()
 
     def _return_to_idle(self) -> None:

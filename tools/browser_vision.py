@@ -633,6 +633,60 @@ def inspect_screen_impl(
     return result
 
 
+_PS_NAVIGATE_SAME_TAB = _PS_FIND_TARGET_WINDOW + "\n" + r"""
+Add-Type -AssemblyName System.Windows.Forms
+$win = [MozzaWinHelper]::FindTargetWindow()
+$browsers = @('chrome', 'msedge', 'firefox', 'brave', 'opera')
+if (-not $win -or ($browsers -notcontains $win.ProcName.ToLowerInvariant())) {
+  Write-Output '{"used_existing":false}'
+  exit 0
+}
+$urlText = ""
+if ($env:MOZZA_URL_B64) {
+  $urlText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:MOZZA_URL_B64)).Trim()
+}
+if (-not $urlText) {
+  Write-Output '{"used_existing":false}'
+  exit 0
+}
+[void][MozzaWinHelper]::ShowWindow($win.Handle, 9)
+[void][MozzaWinHelper]::SetForegroundWindow($win.Handle)
+Start-Sleep -Milliseconds 110
+$staThread = New-Object System.Threading.Thread([System.Threading.ThreadStart]{
+  [System.Windows.Forms.Clipboard]::SetText($urlText)
+})
+$staThread.SetApartmentState([System.Threading.ApartmentState]::STA)
+$staThread.Start()
+$staThread.Join()
+Start-Sleep -Milliseconds 50
+[System.Windows.Forms.SendKeys]::SendWait('^l')
+Start-Sleep -Milliseconds 70
+[System.Windows.Forms.SendKeys]::SendWait('^v')
+Start-Sleep -Milliseconds 60
+[System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+Write-Output '{"used_existing":true}'
+""".strip()
+
+
+def open_url_in_same_tab(url: str) -> bool:
+    """Membuka URL di tab browser yang sudah aktif (Windows) agar tidak menumpuk banyak tab."""
+    if sys.platform != "win32":
+        return False
+    clean = url.strip()
+    if not clean:
+        return False
+    try:
+        env_extra = {"MOZZA_URL_B64": base64.b64encode(clean.encode("utf-8")).decode("ascii")}
+        proc = _run_encoded_ps(_PS_NAVIGATE_SAME_TAB, env_extra=env_extra, timeout=5.0)
+        out = (proc.stdout or "").strip()
+        if out:
+            data = json.loads(out.splitlines()[-1].strip())
+            return bool(data.get("used_existing"))
+    except Exception:
+        pass
+    return False
+
+
 def _build_browser_control_ps(action: str) -> str:
     header = _PS_FIND_TARGET_WINDOW + "\n" + r"""
 Add-Type -AssemblyName System.Windows.Forms
@@ -641,7 +695,7 @@ Add-Type -AssemblyName UIAutomationTypes
 
 $win = [MozzaWinHelper]::FindTargetWindow()
 if (-not $win) {
-  Write-Output '{"ok":false,"message":"Tidak ada jendela browser/aplikasi yang aktif."}'
+  Write-Output '{"ok":false,"message":"Belum ada jendela browser yang terbuka nih."}'
   exit 0
 }
 [void][MozzaWinHelper]::ShowWindow($win.Handle, 9)
@@ -657,19 +711,19 @@ if ($env:MOZZA_TEXT_B64) {
 }
 """
     if action == "scroll_down":
-        body = "[MozzaWinHelper]::mouse_event(0x0800, 0, 0, -600, [UIntPtr]::Zero); Write-Output '{\"ok\":true,\"message\":\"Scroll ke bawah selesai.\"}'"
+        body = "[MozzaWinHelper]::mouse_event(0x0800, 0, 0, -600, [UIntPtr]::Zero); Write-Output '{\"ok\":true,\"message\":\"Oke, sudah kugeser ke bawah.\"}'"
     elif action == "scroll_up":
-        body = "[MozzaWinHelper]::mouse_event(0x0800, 0, 0, 600, [UIntPtr]::Zero); Write-Output '{\"ok\":true,\"message\":\"Scroll ke atas selesai.\"}'"
+        body = "[MozzaWinHelper]::mouse_event(0x0800, 0, 0, 600, [UIntPtr]::Zero); Write-Output '{\"ok\":true,\"message\":\"Oke, sudah kugeser ke atas.\"}'"
     elif action == "back":
-        body = "[System.Windows.Forms.SendKeys]::SendWait('%{LEFT}'); Write-Output '{\"ok\":true,\"message\":\"Kembali ke halaman sebelumnya.\"}'"
+        body = "[System.Windows.Forms.SendKeys]::SendWait('%{LEFT}'); Write-Output '{\"ok\":true,\"message\":\"Sip, sudah balik ke halaman sebelumnya.\"}'"
     elif action == "forward":
-        body = "[System.Windows.Forms.SendKeys]::SendWait('%{RIGHT}'); Write-Output '{\"ok\":true,\"message\":\"Maju ke halaman berikutnya.\"}'"
+        body = "[System.Windows.Forms.SendKeys]::SendWait('%{RIGHT}'); Write-Output '{\"ok\":true,\"message\":\"Oke, lanjut ke halaman berikutnya.\"}'"
     elif action == "new_tab":
-        body = "[System.Windows.Forms.SendKeys]::SendWait('^t'); Write-Output '{\"ok\":true,\"message\":\"Tab baru dibuka.\"}'"
+        body = "[System.Windows.Forms.SendKeys]::SendWait('^t'); Write-Output '{\"ok\":true,\"message\":\"Sip, tab baru sudah dibuka.\"}'"
     elif action == "close_tab":
-        body = "[System.Windows.Forms.SendKeys]::SendWait('^w'); Write-Output '{\"ok\":true,\"message\":\"Tab ditutup.\"}'"
+        body = "[System.Windows.Forms.SendKeys]::SendWait('^w'); Write-Output '{\"ok\":true,\"message\":\"Oke, tab-nya sudah kututup.\"}'"
     elif action == "refresh":
-        body = "[System.Windows.Forms.SendKeys]::SendWait('^r'); Write-Output '{\"ok\":true,\"message\":\"Halaman dimuat ulang.\"}'"
+        body = "[System.Windows.Forms.SendKeys]::SendWait('^r'); Write-Output '{\"ok\":true,\"message\":\"Sip, halamannya sudah ku-refresh.\"}'"
     elif action == "press_key":
         body = r"""
 $keyMap = @{

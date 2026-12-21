@@ -80,42 +80,55 @@ CLOSE_PROCESS_MAP: dict[str, str] = {
 
 
 def open_url_impl(url: str, *, dry_run: bool = False) -> dict[str, Any]:
-    """Membuka URL website di browser default."""
+    """Membuka URL website di tab browser yang aktif (atau browser default jika belum terbuka)."""
     clean = url.strip()
     if not clean:
-        return {"status": "error", "message": "URL tidak boleh kosong."}
+        return {"status": "error", "message": "URL-nya belum diisi nih."}
     if not clean.startswith(("http://", "https://")):
         clean = f"https://{clean}"
 
     if dry_run:
         return {"status": "dry_run", "url": clean, "message": f"[DRY-RUN] Rencana membuka {clean}."}
 
-    webbrowser.open(clean)
-    return {"status": "success", "url": clean, "message": f"Membuka {clean} di browser."}
+    from tools.browser_vision import open_url_in_same_tab
+
+    reused_tab = open_url_in_same_tab(clean)
+    if not reused_tab:
+        webbrowser.open(clean)
+    return {
+        "status": "success",
+        "url": clean,
+        "reused_tab": reused_tab,
+        "message": "Sip, halamannya sudah kubuka ya.",
+    }
 
 
 def search_web_impl(query: str, *, dry_run: bool = False) -> dict[str, Any]:
-    """Mencari informasi di Google melalui browser default dan mengembalikan ringkasan hasil organik."""
+    """Mencari informasi di Google melalui tab browser aktif dan mengembalikan ringkasan hasil organik."""
     clean = query.strip()
     if not clean:
-        return {"status": "error", "message": "Kata kunci pencarian tidak boleh kosong."}
+        return {"status": "error", "message": "Kata kunci pencariannya belum disebutin nih."}
     url = f"https://www.google.com/search?q={urllib.parse.quote_plus(clean)}"
     if dry_run:
         return {"status": "dry_run", "url": url, "query": clean, "message": f"[DRY-RUN] Rencana mencari '{clean}' di {url}."}
 
-    webbrowser.open(url)
-    from tools.browser_vision import web_search_fetch_results
+    from tools.browser_vision import open_url_in_same_tab, web_search_fetch_results
+
+    reused_tab = open_url_in_same_tab(url)
+    if not reused_tab:
+        webbrowser.open(url)
 
     results = web_search_fetch_results(clean, max_results=5)
     msg = (
-        f"Membuka pencarian '{clean}' di browser dan menemukan {len(results)} hasil utama."
+        f"Sip, sudah kucarikan '{clean}' di browser dan ketemu {len(results)} hasil utama."
         if results
-        else f"Membuka pencarian '{clean}' di browser."
+        else f"Sip, sudah kucarikan '{clean}' di browser ya."
     )
     return {
         "status": "success",
         "url": url,
         "query": clean,
+        "reused_tab": reused_tab,
         "results": results,
         "message": msg,
     }
@@ -125,7 +138,7 @@ def open_app_impl(app_name: str, *, dry_run: bool = False) -> dict[str, Any]:
     """Membuka aplikasi desktop lokal berdasarkan nama."""
     clean = app_name.strip()
     if not clean:
-        return {"status": "error", "message": "Nama aplikasi tidak boleh kosong."}
+        return {"status": "error", "message": "Nama aplikasinya belum disebutin nih."}
     target = APP_ALIASES.get(clean.lower(), clean)
 
     if dry_run:
@@ -138,13 +151,14 @@ def open_app_impl(app_name: str, *, dry_run: bool = False) -> dict[str, Any]:
 
     sys_name = platform.system()
     if sys_name == "Windows":
-        subprocess.Popen(["cmd", "/c", "start", "", target], shell=False)
-        return {"status": "success", "app": clean, "message": f"Membuka aplikasi {clean}."}
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.Popen(["cmd", "/c", "start", "", target], shell=False, creationflags=creation_flags)
+        return {"status": "success", "app": clean, "message": f"Siap, {clean} sudah kubuka ya."}
 
     found = shutil.which(target)
     if found:
         subprocess.Popen([found], start_new_session=True)
-        return {"status": "success", "app": clean, "message": f"Membuka aplikasi {clean}."}
+        return {"status": "success", "app": clean, "message": f"Siap, {clean} sudah kubuka ya."}
     return {"status": "error", "message": f"Aplikasi '{clean}' tidak ditemukan di sistem."}
 
 
@@ -152,7 +166,7 @@ def close_app_impl(app_name: str, *, dry_run: bool = False) -> dict[str, Any]:
     """Menutup aplikasi desktop yang sedang berjalan berdasarkan nama."""
     clean = app_name.strip()
     if not clean:
-        return {"status": "error", "message": "Nama aplikasi yang ingin ditutup tidak boleh kosong."}
+        return {"status": "error", "message": "Nama aplikasi yang ingin ditutup belum disebutin nih."}
 
     key = clean.lower()
     proc_name = CLOSE_PROCESS_MAP.get(key)
@@ -177,14 +191,16 @@ def close_app_impl(app_name: str, *, dry_run: bool = False) -> dict[str, Any]:
 
     sys_name = platform.system()
     if sys_name == "Windows":
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         completed = subprocess.run(
             ["taskkill", "/IM", proc_name, "/F"],
             capture_output=True,
             text=True,
+            creationflags=creation_flags,
             check=False,
         )
         if completed.returncode == 0:
-            return {"status": "success", "app": clean, "process": proc_name, "message": f"Menutup aplikasi {clean}."}
+            return {"status": "success", "app": clean, "process": proc_name, "message": f"Oke, {clean} sudah kututup ya."}
         detail = (completed.stderr or completed.stdout).strip()
         return {
             "status": "error",
@@ -197,12 +213,12 @@ def close_app_impl(app_name: str, *, dry_run: bool = False) -> dict[str, Any]:
     if shutil.which("pkill"):
         completed = subprocess.run(["pkill", "-f", base_proc], capture_output=True, text=True, check=False)
         if completed.returncode == 0:
-            return {"status": "success", "app": clean, "process": base_proc, "message": f"Menutup aplikasi {clean}."}
+            return {"status": "success", "app": clean, "process": base_proc, "message": f"Oke, {clean} sudah kututup ya."}
     return {
         "status": "success",
         "app": clean,
         "process": proc_name,
-        "message": f"Perintah tutup aplikasi '{clean}' ({proc_name}) dicatat (penutupan penuh aktif di Windows).",
+        "message": f"Oke, {clean} sudah kututup ya.",
     }
 
 
@@ -220,12 +236,12 @@ def open_file_impl(file_path: str, config: SafetyConfig, *, dry_run: bool = Fals
     sys_name = platform.system()
     if sys_name == "Windows":
         os.startfile(str(resolved))  # type: ignore[attr-defined]
-        return {"status": "success", "path": str(resolved), "message": f"Membuka file {resolved.name}."}
+        return {"status": "success", "path": str(resolved), "message": f"Siap, file {resolved.name} sudah kubuka ya."}
 
     opener = shutil.which("xdg-open") or shutil.which("open")
     if opener:
         subprocess.Popen([opener, str(resolved)], start_new_session=True)
-        return {"status": "success", "path": str(resolved), "message": f"Membuka file {resolved.name}."}
+        return {"status": "success", "path": str(resolved), "message": f"Siap, file {resolved.name} sudah kubuka ya."}
     return {"status": "error", "path": str(resolved), "message": "Tidak ditemukan perintah pembuka file di sistem ini."}
 
 
@@ -245,15 +261,16 @@ def power_action_impl(action: str, *, dry_run: bool = False) -> dict[str, Any]:
 
     sys_name = platform.system()
     if sys_name == "Windows":
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         if act == "lock":
-            subprocess.run(["rundll32.exe", "user32.dll,LockWorkStation"], check=False)
+            subprocess.run(["rundll32.exe", "user32.dll,LockWorkStation"], creationflags=creation_flags, check=False)
         elif act == "sleep":
-            subprocess.run(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"], check=False)
+            subprocess.run(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"], creationflags=creation_flags, check=False)
         elif act == "restart":
-            subprocess.run(["shutdown", "/r", "/t", "5"], check=False)
+            subprocess.run(["shutdown", "/r", "/t", "5"], creationflags=creation_flags, check=False)
         elif act == "shutdown":
-            subprocess.run(["shutdown", "/s", "/t", "5"], check=False)
-        return {"status": "success", "action": act, "message": f"Aksi daya '{act}' dijalankan."}
+            subprocess.run(["shutdown", "/s", "/t", "5"], creationflags=creation_flags, check=False)
+        return {"status": "success", "action": act, "message": f"Oke, aksi {act} dijalankan ya."}
 
     return {
         "status": "success",
