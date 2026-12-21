@@ -3,11 +3,24 @@
 from __future__ import annotations
 
 import html
+import math
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QRegion
+from PyQt6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import (
+    QAction,
+    QColor,
+    QConicalGradient,
+    QIcon,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QRadialGradient,
+    QRegion,
+)
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -30,20 +43,251 @@ from ui.worker_bridge import WorkerBridge
 from voice.feedback import STATE_VISUALS, TtsSpeaker, WidgetState
 from voice.listener import VoiceCaptureResult, VoiceListener
 
+_ORB_PALETTES: dict[WidgetState, tuple[str, str, str]] = {
+    # (primary_glow, secondary_accent, core_tint)
+    WidgetState.IDLE: ("#38bdf8", "#6366f1", "#0c1933"),
+    WidgetState.LISTENING: ("#00e5ff", "#0ea5e9", "#052538"),
+    WidgetState.THINKING: ("#facc15", "#f59e0b", "#291c04"),
+    WidgetState.EXECUTING: ("#4ade80", "#16a34a", "#072617"),
+    WidgetState.CONFIRMING: ("#fb923c", "#ea580c", "#2d1305"),
+}
+
 
 def _create_orb_icon(color_hex: str = "#38bdf8") -> QIcon:
     pix = QPixmap(64, 64)
     pix.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pix)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setBrush(QColor("#0f172a"))
-    painter.setPen(QPen(QColor(color_hex), 4))
-    painter.drawEllipse(6, 6, 52, 52)
-    painter.setBrush(QColor(color_hex))
+
+    primary = QColor(color_hex)
+    outer = QRadialGradient(QPointF(32.0, 32.0), 30.0)
+    outer.setColorAt(0.0, QColor(primary.red(), primary.green(), primary.blue(), 110))
+    outer.setColorAt(0.7, QColor("#0c1933"))
+    outer.setColorAt(1.0, QColor("#040812"))
+    painter.setPen(QPen(primary, 3.0))
+    painter.setBrush(outer)
+    painter.drawEllipse(QRectF(4.0, 4.0, 56.0, 56.0))
+
+    sphere = QRadialGradient(QPointF(24.0, 20.0), 26.0)
+    sphere.setColorAt(0.0, QColor(255, 255, 255, 190))
+    sphere.setColorAt(0.35, primary)
+    sphere.setColorAt(1.0, QColor("#0a1428"))
     painter.setPen(Qt.PenStyle.NoPen)
-    painter.drawEllipse(22, 22, 20, 20)
+    painter.setBrush(sphere)
+    painter.drawEllipse(QRectF(17.0, 17.0, 30.0, 30.0))
+
+    painter.setBrush(QColor(255, 255, 255, 150))
+    painter.drawEllipse(QRectF(20.0, 16.0, 13.0, 6.0))
     painter.end()
     return QIcon(pix)
+
+
+class AnimatedOrbWidget(QWidget):
+    """Orb AI 3D bercahaya dengan cincin energi berputar, gelombang suara, dan reaksi hover."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._state = WidgetState.IDLE
+        self._phase = 0.0
+        self._audio_level = 0.0
+        self._hovered = False
+        self._text = "M"
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+
+    def setText(self, text: str) -> None:
+        self._text = text
+        self.update()
+
+    def text(self) -> str:
+        return self._text
+
+    def setAlignment(self, _align: Any) -> None:
+        """No-op compatibility shim untuk kode lama."""
+
+    def set_state(self, state: WidgetState) -> None:
+        self._state = state
+        self.update()
+
+    def set_phase(self, phase: float) -> None:
+        self._phase = phase
+        self.update()
+
+    def set_audio_level(self, level: float) -> None:
+        self._audio_level = max(0.0, min(1.0, float(level)))
+        self.update()
+
+    def enterEvent(self, event: Any) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: Any) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event: Any) -> None:
+        del event
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        w = float(self.width())
+        h = float(self.height())
+        size = min(w, h)
+        if size <= 4.0:
+            return
+        cx, cy = w * 0.5, h * 0.5
+        r = size * 0.5
+
+        c1_hex, c2_hex, core_hex = _ORB_PALETTES[self._state]
+        c1 = QColor(c1_hex)
+        c2 = QColor(c2_hex)
+        core_tint = QColor(core_hex)
+
+        breath = 0.5 + 0.5 * math.sin(self._phase * 2.2)
+        hover_boost = 0.14 if self._hovered else 0.0
+
+        # 1) Halo luar bercahaya lembut
+        halo = QRadialGradient(QPointF(cx, cy), r)
+        halo_alpha = int(min(255, (125 + 55 * breath + hover_boost * 180)))
+        halo.setColorAt(0.0, QColor(c1.red(), c1.green(), c1.blue(), 0))
+        halo.setColorAt(0.68, QColor(c1.red(), c1.green(), c1.blue(), halo_alpha))
+        halo.setColorAt(0.90, QColor(c2.red(), c2.green(), c2.blue(), int(halo_alpha * 0.65)))
+        halo.setColorAt(1.0, QColor(c2.red(), c2.green(), c2.blue(), 0))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(halo)
+        painter.drawEllipse(QRectF(cx - r, cy - r, r * 2.0, r * 2.0))
+
+        # 2) Bola kaca gelap 3D (lighting kiri-atas)
+        ball_r = r * 0.90
+        glass = QRadialGradient(QPointF(cx - ball_r * 0.34, cy - ball_r * 0.38), ball_r * 1.48)
+        glass.setColorAt(0.0, QColor(min(255, core_tint.red() + 65), min(255, core_tint.green() + 85), min(255, core_tint.blue() + 120)))
+        glass.setColorAt(0.45, core_tint)
+        glass.setColorAt(0.85, QColor("#060b18"))
+        glass.setColorAt(1.0, QColor("#02050d"))
+        painter.setBrush(glass)
+        painter.setPen(QPen(QColor(c1.red(), c1.green(), c1.blue(), 195 if self._hovered else 155), max(1.2, size * 0.032)))
+        painter.drawEllipse(QRectF(cx - ball_r, cy - ball_r, ball_r * 2.0, ball_r * 2.0))
+
+        # 3) Dual rotating neon energy arcs
+        speed = 2.6 if self._state in {WidgetState.THINKING, WidgetState.LISTENING} else (1.5 if self._hovered else 0.9)
+        angle_deg = (self._phase * speed * 57.2958) % 360.0
+        arc_r = ball_r * 0.86
+        arc_rect = QRectF(cx - arc_r, cy - arc_r, arc_r * 2.0, arc_r * 2.0)
+
+        conic = QConicalGradient(QPointF(cx, cy), -angle_deg)
+        conic.setColorAt(0.0, c1)
+        conic.setColorAt(0.35, c2)
+        conic.setColorAt(0.65, QColor(255, 255, 255, 210))
+        conic.setColorAt(1.0, c1)
+
+        arc_pen = QPen(conic, max(1.8, size * 0.055))
+        arc_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(arc_pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawArc(arc_rect, int(angle_deg * 16), int(115 * 16))
+
+        arc_pen2 = QPen(QColor(c2.red(), c2.green(), c2.blue(), 175), max(1.4, size * 0.04))
+        arc_pen2.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(arc_pen2)
+        painter.drawArc(arc_rect, int((angle_deg + 195.0) * 16), int(85 * 16))
+
+        # 4) Inti animasi sesuai status (tanpa huruf M statis)
+        inner_r = ball_r * 0.42
+        if self._state == WidgetState.LISTENING:
+            bar_count = 5
+            bar_w = max(2.0, size * 0.06)
+            gap = max(1.6, size * 0.04)
+            total_w = bar_count * bar_w + (bar_count - 1) * gap
+            start_x = cx - total_w * 0.5
+            painter.setPen(Qt.PenStyle.NoPen)
+            for i in range(bar_count):
+                wave = 0.5 + 0.5 * math.sin(self._phase * 6.5 + i * 1.1)
+                bh = size * (0.14 + 0.30 * (self._audio_level * 0.75 + wave * 0.55))
+                bh = max(size * 0.12, min(size * 0.50, bh))
+                bar_color = QColor(c1.red(), c1.green(), c1.blue(), 235) if i % 2 == 0 else QColor(224, 247, 255, 240)
+                painter.setBrush(bar_color)
+                painter.drawRoundedRect(QRectF(start_x + i * (bar_w + gap), cy - bh * 0.5, bar_w, bh), bar_w * 0.5, bar_w * 0.5)
+        elif self._state == WidgetState.THINKING:
+            painter.setPen(Qt.PenStyle.NoPen)
+            orbit_r = inner_r * 0.95
+            for i in range(3):
+                a = self._phase * 4.2 + i * (2.0 * math.pi / 3.0)
+                nx = cx + math.cos(a) * orbit_r
+                ny = cy + math.sin(a) * orbit_r
+                nr = size * (0.065 + 0.02 * math.sin(self._phase * 5.0 + i))
+                node_col = QColor(255, 255, 230, 245) if i == 0 else c1
+                painter.setBrush(node_col)
+                painter.drawEllipse(QRectF(nx - nr, ny - nr, nr * 2.0, nr * 2.0))
+            core_glow = QRadialGradient(QPointF(cx, cy), inner_r * 0.65)
+            core_glow.setColorAt(0.0, QColor(255, 248, 196, 175))
+            core_glow.setColorAt(1.0, QColor(c1.red(), c1.green(), c1.blue(), 0))
+            painter.setBrush(core_glow)
+            painter.drawEllipse(QRectF(cx - inner_r * 0.65, cy - inner_r * 0.65, inner_r * 1.3, inner_r * 1.3))
+        elif self._state == WidgetState.EXECUTING:
+            pulse_r = inner_r * (0.85 + 0.25 * breath)
+            pulse_grad = QRadialGradient(QPointF(cx, cy), pulse_r)
+            pulse_grad.setColorAt(0.0, QColor(187, 247, 208, 220))
+            pulse_grad.setColorAt(0.6, QColor(c1.red(), c1.green(), c1.blue(), 120))
+            pulse_grad.setColorAt(1.0, QColor(c1.red(), c1.green(), c1.blue(), 0))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(pulse_grad)
+            painter.drawEllipse(QRectF(cx - pulse_r, cy - pulse_r, pulse_r * 2.0, pulse_r * 2.0))
+            check_pen = QPen(QColor("#ecfdf5"), max(2.0, size * 0.068))
+            check_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            check_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(check_pen)
+            p1 = QPointF(cx - size * 0.14, cy + size * 0.01)
+            p2 = QPointF(cx - size * 0.03, cy + size * 0.11)
+            p3 = QPointF(cx + size * 0.15, cy - size * 0.10)
+            painter.drawLine(p1, p2)
+            painter.drawLine(p2, p3)
+        elif self._state == WidgetState.CONFIRMING:
+            pulse_r = inner_r * (0.9 + 0.25 * breath)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(c1.red(), c1.green(), c1.blue(), int(90 + 70 * breath)))
+            painter.drawEllipse(QRectF(cx - pulse_r, cy - pulse_r, pulse_r * 2.0, pulse_r * 2.0))
+            exc_pen = QPen(QColor("#fff7ed"), max(2.2, size * 0.075))
+            exc_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(exc_pen)
+            painter.drawLine(QPointF(cx, cy - size * 0.14), QPointF(cx, cy + size * 0.03))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#fff7ed"))
+            dot_r = max(1.6, size * 0.042)
+            painter.drawEllipse(QRectF(cx - dot_r, cy + size * 0.10 - dot_r, dot_r * 2.0, dot_r * 2.0))
+        else:
+            # IDLE: neural glowing iris + breathing ring + orbiting micro-spark
+            iris_r = inner_r * (0.88 + 0.16 * breath)
+            iris = QRadialGradient(QPointF(cx - iris_r * 0.25, cy - iris_r * 0.25), iris_r * 1.35)
+            iris.setColorAt(0.0, QColor(224, 247, 255, 245))
+            iris.setColorAt(0.45, c1)
+            iris.setColorAt(0.88, c2)
+            iris.setColorAt(1.0, QColor(c2.red(), c2.green(), c2.blue(), 10))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(iris)
+            painter.drawEllipse(QRectF(cx - iris_r, cy - iris_r, iris_r * 2.0, iris_r * 2.0))
+
+            ring_r = inner_r * (1.28 + 0.14 * breath)
+            painter.setPen(QPen(QColor(224, 242, 254, int(110 + 95 * breath)), max(1.0, size * 0.025)))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(QRectF(cx - ring_r, cy - ring_r, ring_r * 2.0, ring_r * 2.0))
+
+            sa = self._phase * 2.1
+            sx = cx + math.cos(sa) * ring_r
+            sy = cy + math.sin(sa) * ring_r
+            sr = max(1.6, size * 0.042)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 240))
+            painter.drawEllipse(QRectF(sx - sr, sy - sr, sr * 2.0, sr * 2.0))
+
+        # 5) Kilau specular kaca di kiri-atas untuk efek 3D glossy
+        spec_rect = QRectF(cx - ball_r * 0.54, cy - ball_r * 0.72, ball_r * 0.90, ball_r * 0.36)
+        spec_grad = QLinearGradient(spec_rect.topLeft(), spec_rect.bottomLeft())
+        spec_grad.setColorAt(0.0, QColor(255, 255, 255, 135))
+        spec_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(spec_grad)
+        painter.drawEllipse(spec_rect)
 
 
 class MainStatusDialog(QDialog):
@@ -161,8 +405,9 @@ class FloatingVoiceWidget(QWidget):
         self._setup_tray()
         self._connect_signals()
 
+        self._anim_phase = 0.0
         self._anim_timer = QTimer(self)
-        self._anim_timer.setInterval(90)
+        self._anim_timer.setInterval(40)
         self._anim_timer.timeout.connect(self._on_anim_tick)
 
         self._reset_timer = QTimer(self)
@@ -177,6 +422,7 @@ class FloatingVoiceWidget(QWidget):
             pos_y = max(geom.top() + 8, min(pos_y, geom.bottom() - self.IDLE_SIZE.height() - 8))
         self.move(pos_x, pos_y)
         self.set_visual_state(WidgetState.IDLE)
+        self._anim_timer.start()
         self.listener.start_hotkey_listener()
         self.listener.start_wake_word_listener()
 
@@ -203,17 +449,17 @@ class FloatingVoiceWidget(QWidget):
 
     def _setup_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(10, 10, 10, 10)
+        root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(8)
+        self._root_layout = root
 
         # Header / Orb row
         top_row = QHBoxLayout()
         top_row.setContentsMargins(0, 0, 0, 0)
         top_row.setSpacing(8)
 
-        self.orb_label = QLabel("M")
-        self.orb_label.setFixedSize(36, 36)
-        self.orb_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.orb_label = AnimatedOrbWidget(self)
+        self.orb_label.setFixedSize(self.IDLE_SIZE)
         top_row.addWidget(self.orb_label)
 
         self.toast_label = QLabel("")
@@ -269,8 +515,11 @@ class FloatingVoiceWidget(QWidget):
         self.chat_view = QTextBrowser()
         self.chat_view.setOpenExternalLinks(True)
         self.chat_view.setStyleSheet(
-            "QTextBrowser { background-color: #0f172a; color: #e2e8f0; border: 1px solid #1e293b; "
-            "border-radius: 10px; padding: 8px; font-size: 12px; }"
+            "QTextBrowser { background-color: #070e1d; color: #e2e8f0; border: 1px solid #1e2c48; "
+            "border-radius: 12px; padding: 8px; font-size: 12px; }"
+            "QScrollBar:vertical { background: #070e1d; width: 6px; margin: 2px; }"
+            "QScrollBar::handle:vertical { background: #26395c; border-radius: 3px; min-height: 20px; }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
         )
         self.chat_view.hide()
         root.addWidget(self.chat_view, 1)
@@ -283,14 +532,16 @@ class FloatingVoiceWidget(QWidget):
         self.btn_approve = QPushButton("Setujui")
         self.btn_approve.setStyleSheet(
             "QPushButton { background-color: #22c55e; color: #052e16; border: none; "
-            "border-radius: 6px; padding: 5px 12px; font-size: 11px; font-weight: 700; }"
+            "border-radius: 7px; padding: 5px 12px; font-size: 11px; font-weight: 700; }"
+            "QPushButton:hover { background-color: #4ade80; }"
         )
         self.btn_approve.clicked.connect(lambda: self._handle_confirmation(True))
 
         self.btn_cancel = QPushButton("Batal")
         self.btn_cancel.setStyleSheet(
             "QPushButton { background-color: #ef4444; color: #ffffff; border: none; "
-            "border-radius: 6px; padding: 5px 12px; font-size: 11px; font-weight: 700; }"
+            "border-radius: 7px; padding: 5px 12px; font-size: 11px; font-weight: 700; }"
+            "QPushButton:hover { background-color: #f87171; }"
         )
         self.btn_cancel.clicked.connect(lambda: self._handle_confirmation(False))
 
@@ -307,31 +558,32 @@ class FloatingVoiceWidget(QWidget):
         self.input_row.setSpacing(6)
 
         self.btn_mic = QPushButton("Mic")
-        self.btn_mic.setFixedHeight(32)
+        self.btn_mic.setFixedHeight(34)
         self.btn_mic.setToolTip(f"Rekam suara ({self.settings.voice_hotkey})")
         self.btn_mic.setStyleSheet(
-            "QPushButton { background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; "
-            "border-radius: 8px; padding: 0 10px; font-size: 11px; font-weight: 700; }"
-            "QPushButton:hover { border-color: #38bdf8; }"
+            "QPushButton { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #1d2b49, stop:1 #111b30); "
+            "color: #e0f2fe; border: 1px solid #334e7d; border-radius: 10px; padding: 0 11px; "
+            "font-size: 11px; font-weight: 700; }"
+            "QPushButton:hover { border-color: #38bdf8; color: #ffffff; }"
         )
         self.btn_mic.clicked.connect(self.toggle_voice_capture)
 
         self.chat_input = QLineEdit()
-        self.chat_input.setFixedHeight(32)
+        self.chat_input.setFixedHeight(34)
         self.chat_input.setPlaceholderText("Ketik perintah untuk mozza1...")
         self.chat_input.setStyleSheet(
-            "QLineEdit { background-color: #0f172a; color: #f8fafc; border: 1px solid #334155; "
-            "border-radius: 8px; padding: 0 10px; font-size: 12px; }"
-            "QLineEdit:focus { border-color: #38bdf8; }"
+            "QLineEdit { background-color: #0b1426; color: #f8fafc; border: 1px solid #26395c; "
+            "border-radius: 10px; padding: 0 11px; font-size: 12px; }"
+            "QLineEdit:focus { border-color: #38bdf8; background-color: #0d182e; }"
         )
         self.chat_input.returnPressed.connect(self._send_text_from_input)
 
         self.btn_send = QPushButton("Kirim")
-        self.btn_send.setFixedHeight(32)
+        self.btn_send.setFixedHeight(34)
         self.btn_send.setStyleSheet(
-            "QPushButton { background-color: #0ea5e9; color: #082f49; border: none; "
-            "border-radius: 8px; padding: 0 12px; font-size: 11px; font-weight: 700; }"
-            "QPushButton:hover { background-color: #38bdf8; }"
+            "QPushButton { background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #0ea5e9, stop:1 #6366f1); "
+            "color: #ffffff; border: none; border-radius: 10px; padding: 0 14px; font-size: 11px; font-weight: 700; }"
+            "QPushButton:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #38bdf8, stop:1 #818cf8); }"
         )
         self.btn_send.clicked.connect(self._send_text_from_input)
 
@@ -450,14 +702,15 @@ class FloatingVoiceWidget(QWidget):
             if role == "user":
                 blocks.append(
                     f'<div style="margin:6px 0; text-align:right;">'
-                    f'<span style="background:#0284c7; color:#ffffff; padding:6px 10px; '
-                    f'border-radius:10px; display:inline-block;">{safe}</span></div>'
+                    f'<span style="background-color:#0369a1; color:#f0f9ff; padding:7px 11px; '
+                    f'border-radius:11px; display:inline-block; border:1px solid #38bdf8;">{safe}</span></div>'
                 )
             else:
                 blocks.append(
                     f'<div style="margin:6px 0; text-align:left;">'
-                    f'<span style="background:#1e293b; color:#e2e8f0; padding:6px 10px; '
-                    f'border-radius:10px; display:inline-block;"><b>mozza1:</b> {safe}</span></div>'
+                    f'<span style="background-color:#131f37; color:#e2e8f0; padding:7px 11px; '
+                    f'border-radius:11px; display:inline-block; border:1px solid #26395c;">'
+                    f'<b style="color:#38bdf8;">mozza1:</b> {safe}</span></div>'
                 )
         self.chat_view.setHtml("".join(blocks))
         sb = self.chat_view.verticalScrollBar()
@@ -465,12 +718,15 @@ class FloatingVoiceWidget(QWidget):
             sb.setValue(sb.maximum())
 
     def set_visual_state(self, state: WidgetState, message: str | None = None) -> None:
-        """Mengubah warna, ukuran (56x56 idle -> bar/chat panel), dan tombol aksi widget."""
+        """Mengubah warna, ukuran (56x56 orb animasi idle -> bar/chat panel), dan tombol aksi widget."""
         self._state = state
         spec = STATE_VISUALS[state]
         self._toast_text = message or spec.label
+        self.orb_label.set_state(state)
 
         if self._chat_open:
+            self._root_layout.setContentsMargins(10, 10, 10, 10)
+            self.orb_label.setFixedSize(38, 38)
             self.setFixedSize(self.CHAT_SIZE)
             self.toast_label.setText(self._toast_text)
             self.toast_label.show()
@@ -487,11 +743,9 @@ class FloatingVoiceWidget(QWidget):
             else:
                 self.btn_approve.hide()
                 self.btn_cancel.hide()
-            if state in {WidgetState.LISTENING, WidgetState.THINKING}:
-                self._anim_timer.start()
-            else:
-                self._anim_timer.stop()
         elif state == WidgetState.IDLE:
+            self._root_layout.setContentsMargins(0, 0, 0, 0)
+            self.orb_label.setFixedSize(self.IDLE_SIZE)
             self.setFixedSize(self.IDLE_SIZE)
             self.toast_label.hide()
             self.brain_combo.hide()
@@ -503,8 +757,9 @@ class FloatingVoiceWidget(QWidget):
             self.btn_send.hide()
             self.btn_approve.hide()
             self.btn_cancel.hide()
-            self._anim_timer.stop()
         elif state == WidgetState.CONFIRMING:
+            self._root_layout.setContentsMargins(10, 10, 10, 10)
+            self.orb_label.setFixedSize(38, 38)
             self.setFixedSize(self.CONFIRM_SIZE)
             self.toast_label.setText(self._toast_text)
             self.toast_label.show()
@@ -517,8 +772,9 @@ class FloatingVoiceWidget(QWidget):
             self.btn_send.hide()
             self.btn_approve.show()
             self.btn_cancel.show()
-            self._anim_timer.stop()
         else:
+            self._root_layout.setContentsMargins(10, 10, 10, 10)
+            self.orb_label.setFixedSize(38, 38)
             self.setFixedSize(self.ACTIVE_SIZE)
             self.toast_label.setText(self._toast_text)
             self.toast_label.show()
@@ -531,17 +787,10 @@ class FloatingVoiceWidget(QWidget):
             self.btn_send.hide()
             self.btn_approve.hide()
             self.btn_cancel.hide()
-            if state in {WidgetState.LISTENING, WidgetState.THINKING}:
-                self._anim_timer.start()
-            else:
-                self._anim_timer.stop()
 
         self.btn_mic.setText("Stop" if state == WidgetState.LISTENING else "Mic")
-        self.orb_label.setStyleSheet(
-            f"background-color: {spec.primary_color}; color: #ffffff; "
-            f"border: 2px solid {spec.border_color}; border-radius: 18px; "
-            "font-weight: 800; font-size: 14px;"
-        )
+        if not self._anim_timer.isActive():
+            self._anim_timer.start()
         self._apply_window_mask()
         self.update()
 
@@ -555,39 +804,53 @@ class FloatingVoiceWidget(QWidget):
 
     def paintEvent(self, event: Any) -> None:
         del event
+        if not self._chat_open and self._state == WidgetState.IDLE:
+            # Orb 3D mengisi seluruh lingkaran 56x56 secara penuh
+            return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         spec = STATE_VISUALS[self._state]
-        bg = QColor("#0b101b")
+        c1_hex, c2_hex, _core_hex = _ORB_PALETTES[self._state]
+
+        rect = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
+        bg = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+        bg.setColorAt(0.0, QColor("#081021"))
+        bg.setColorAt(0.55, QColor("#0d172c"))
+        bg.setColorAt(1.0, QColor("#09101f"))
+
+        border = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        border.setColorAt(0.0, QColor(c1_hex))
+        border.setColorAt(0.5, QColor(spec.border_color))
+        border.setColorAt(1.0, QColor(c2_hex))
+
         painter.setBrush(bg)
-        painter.setPen(QPen(QColor(spec.border_color), 2))
-        radius = 28 if (not self._chat_open and self._state == WidgetState.IDLE) else 18
-        painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), radius, radius)
+        painter.setPen(QPen(border, 2.0))
+        painter.drawRoundedRect(rect, 18.0, 18.0)
+
+        # Garis kilau tipis di tepi atas panel
+        painter.setPen(QPen(QColor(255, 255, 255, 38), 1.0))
+        painter.drawLine(QPointF(rect.left() + 20.0, rect.top() + 1.5), QPointF(rect.right() - 20.0, rect.top() + 1.5))
 
         if self._state == WidgetState.LISTENING and not self._chat_open:
-            bar_x = self.width() - 48
+            bar_x = self.width() - 52
             mid_y = self.height() // 2
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor("#38bdf8"))
             for i in range(4):
-                amp = 6 + int((self._audio_level * 22 + (self._pulse_phase + i * 3) % 8))
-                amp = min(28, max(6, amp))
+                wave = 0.5 + 0.5 * math.sin(self._anim_phase * 7.0 + i * 1.1)
+                amp = 6 + int(self._audio_level * 22 + wave * 12)
+                amp = min(30, max(6, amp))
+                painter.setBrush(QColor(c1_hex) if i % 2 == 0 else QColor("#bae6fd"))
                 painter.drawRoundedRect(bar_x + i * 9, mid_y - amp // 2, 5, amp, 2, 2)
 
     def _on_anim_tick(self) -> None:
+        self._anim_phase = (self._anim_phase + 0.09) % (20.0 * math.pi)
         self._pulse_phase = (self._pulse_phase + 1) % 12
-        if self._state == WidgetState.THINKING:
-            dots = "." * ((self._pulse_phase % 3) + 1)
-            self.orb_label.setText(dots)
-        elif self._state == WidgetState.LISTENING:
-            self.orb_label.setText("●" if self._pulse_phase % 2 == 0 else "○")
-        else:
-            self.orb_label.setText("M")
-        self.update()
+        self.orb_label.set_phase(self._anim_phase)
+        if self._state == WidgetState.LISTENING and not self._chat_open:
+            self.update()
 
     def _return_to_idle(self) -> None:
         if not self.listener.is_recording and not self.bridge.is_busy:
-            self.orb_label.setText("M")
             self.set_visual_state(WidgetState.IDLE)
 
     def _send_text_from_input(self) -> None:
@@ -628,6 +891,7 @@ class FloatingVoiceWidget(QWidget):
 
     def _on_audio_level(self, level: float) -> None:
         self._audio_level = level
+        self.orb_label.set_audio_level(level)
 
     def _on_audio_captured(self, result: VoiceCaptureResult) -> None:
         if result.transcript:
@@ -834,10 +1098,17 @@ class FloatingVoiceWidget(QWidget):
                 self.raise_()
 
     def _quit_app(self) -> None:
+        self._anim_timer.stop()
+        self._reset_timer.stop()
         self.listener.stop_wake_word_listener()
         self.listener.stop_hotkey_listener()
         self.tts.stop()
         QApplication.quit()
+
+    def closeEvent(self, event: Any) -> None:
+        self._anim_timer.stop()
+        self._reset_timer.stop()
+        super().closeEvent(event)
 
     def mousePressEvent(self, event: Any) -> None:
         if event.button() == Qt.MouseButton.LeftButton:

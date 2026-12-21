@@ -2,15 +2,55 @@
 
 from __future__ import annotations
 
+import json
 import platform
+import re
 import subprocess
 import urllib.parse
+import urllib.request
 import webbrowser
 from typing import Any
 
+_YT_VIDEO_RENDERER_RE = re.compile(r'"videoRenderer"\s*:\s*\{\s*"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"')
+_YT_VIDEO_ID_RE = re.compile(r'"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"')
+_YT_TITLE_RE = re.compile(r'"title"\s*:\s*\{\s*"runs"\s*:\s*\[\s*\{\s*"text"\s*:\s*"([^"]{2,120})"')
+
+
+def _resolve_youtube_watch_url(search_url: str, timeout: float = 4.0) -> tuple[str | None, str | None]:
+    """Mengambil videoId organik teratas & judul dari hasil pencarian YouTube agar langsung autoplay."""
+    try:
+        req = urllib.request.Request(
+            search_url,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                ),
+                "Accept-Language": "id-ID,id;q=0.9,en;q=0.8",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            html = resp.read(614_400).decode("utf-8", errors="ignore")
+        match = _YT_VIDEO_RENDERER_RE.search(html) or _YT_VIDEO_ID_RE.search(html)
+        if not match:
+            return (None, None)
+        video_id = match.group(1)
+        title: str | None = None
+        snippet = html[match.start() : match.start() + 1800]
+        t_match = _YT_TITLE_RE.search(snippet)
+        if t_match:
+            raw_title = t_match.group(1)
+            try:
+                title = str(json.loads(f'"{raw_title}"')).strip()
+            except Exception:
+                title = raw_title.strip()
+        return (f"https://www.youtube.com/watch?v={video_id}&autoplay=1", title or None)
+    except Exception:
+        return (None, None)
+
 
 def play_track(query: str, platform_name: str = "youtube", *, dry_run: bool = False) -> dict[str, Any]:
-    """Memutar lagu atau musik berdasarkan judul/artis di YouTube atau Spotify.
+    """Memutar lagu atau musik berdasarkan judul/artis langsung di YouTube (autoplay) atau Spotify.
 
     Args:
         query: Judul lagu dan/atau nama penyanyi (contoh: 'Mahalini Sial').
@@ -41,14 +81,27 @@ def play_track(query: str, platform_name: str = "youtube", *, dry_run: bool = Fa
             "message": f"[DRY-RUN] Rencana memutar '{clean_query}' di {plat} ({url}).",
         }
 
+    autoplay = False
+    resolved_title: str | None = None
+    if plat == "youtube":
+        direct_url, resolved_title = _resolve_youtube_watch_url(url)
+        if direct_url:
+            url = direct_url
+            autoplay = True
+
     opened = webbrowser.open(url)
-    return {
+    display_name = resolved_title or clean_query
+    payload: dict[str, Any] = {
         "status": "success" if opened else "warning",
         "query": clean_query,
         "platform": plat,
         "url": url,
-        "message": f"Memutar '{clean_query}' di {plat}.",
+        "autoplay": autoplay,
+        "message": f"Memutar '{display_name}' di {'YouTube' if plat == 'youtube' else plat}.",
     }
+    if resolved_title:
+        payload["title"] = resolved_title
+    return payload
 
 
 def control_media_playback(action: str, *, dry_run: bool = False) -> dict[str, Any]:

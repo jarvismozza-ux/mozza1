@@ -696,6 +696,156 @@ class TestGeminiSpeedAndQwenParity(unittest.TestCase):
         self.assertTrue(fake_proc.stdin.was_closed)
         self.assertTrue(fake_proc.terminated)
 
+    def test_youtube_direct_autoplay_resolution(self) -> None:
+        import io
+        from unittest.mock import patch
+
+        from tools.media_control import _resolve_youtube_watch_url
+
+        fake_html = (
+            '{"adSlotRenderer":{"videoId":"ADVIDEO1111"}}'
+            '{"videoRenderer":{"videoId":"dQw4w9WgXcQ","title":{"runs":[{"text":"Tulus - Hati-Hati di Jalan"}]}}}'
+        ).encode("utf-8")
+
+        class FakeResp(io.BytesIO):
+            def __enter__(self) -> "FakeResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                self.close()
+
+        with patch("tools.media_control.urllib.request.urlopen", return_value=FakeResp(fake_html)):
+            url, title = _resolve_youtube_watch_url("https://www.youtube.com/results?search_query=tulus")
+        self.assertEqual(url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ&autoplay=1")
+        self.assertEqual(title, "Tulus - Hati-Hati di Jalan")
+
+        opened_urls: list[str] = []
+        with (
+            patch("tools.media_control.urllib.request.urlopen", return_value=FakeResp(fake_html)),
+            patch("tools.media_control.webbrowser.open", side_effect=lambda u: (opened_urls.append(u), True)[1]),
+        ):
+            res = play_track("Tulus Hati-Hati di Jalan", dry_run=False)
+        self.assertEqual(res["status"], "success")
+        self.assertTrue(res["autoplay"])
+        self.assertEqual(res["url"], "https://www.youtube.com/watch?v=dQw4w9WgXcQ&autoplay=1")
+        self.assertEqual(opened_urls, ["https://www.youtube.com/watch?v=dQw4w9WgXcQ&autoplay=1"])
+        self.assertIn("Tulus - Hati-Hati di Jalan", res["message"])
+
+    def test_browser_vision_html_ddg_inspect_and_control(self) -> None:
+        from core.ollama_brain import build_ollama_tools_schema
+        from tools.browser_vision import (
+            browser_control_impl,
+            inspect_screen_impl,
+            parse_ddg_search_results,
+            parse_html_page,
+            read_webpage_impl,
+        )
+
+        page_html = (
+            "<html><head><title>Daftar Hotel Jepang</title><style>.x{}</style></head>"
+            "<body><script>bad()</script><h1>Hotel Sakura Tokyo</h1>"
+            '<a href="/hotel-sakura">Hotel Sakura</a>'
+            '<a href="https://ads.doubleclick.net/x">Iklan</a></body></html>'
+        )
+        parsed = parse_html_page(page_html, base_url="https://example.com")
+        self.assertEqual(parsed["title"], "Daftar Hotel Jepang")
+        self.assertIn("Hotel Sakura Tokyo", parsed["content"])
+        self.assertNotIn("bad()", parsed["content"])
+        self.assertEqual(parsed["links"], [{"text": "Hotel Sakura", "url": "https://example.com/hotel-sakura"}])
+
+        ddg_html = (
+            '<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fhotel.example%2Fsakura">Hotel Sakura</a>'
+            '<a class="result__snippet">Hotel nyaman di Tokyo</a>'
+            '<a class="result__a" href="https://duckduckgo.com/y.js?ad_domain=spam">Iklan Spam</a>'
+        )
+        ddg_results = parse_ddg_search_results(ddg_html, max_results=5)
+        self.assertEqual(len(ddg_results), 1)
+        self.assertEqual(ddg_results[0]["url"], "https://hotel.example/sakura")
+        self.assertEqual(ddg_results[0]["snippet"], "Hotel nyaman di Tokyo")
+
+        wp = read_webpage_impl("https://example.com", fetch_fn=lambda _u: page_html)
+        self.assertEqual(wp["status"], "success")
+        self.assertEqual(wp["title"], "Daftar Hotel Jepang")
+
+        insp = inspect_screen_impl(
+            question="Apa yang terlihat?",
+            uia_fn=lambda: {
+                "window_title": "Hotel Sakura - Chrome",
+                "process_name": "chrome",
+                "browser_url": "https://example.com",
+                "visible_elements": [{"type": "link", "text": "Hotel Sakura"}],
+            },
+            capture_fn=lambda: b"fakejpeg",
+            vision_fn=lambda _b, _q: "Terlihat daftar Hotel Sakura di Tokyo.",
+        )
+        self.assertEqual(insp["status"], "success")
+        self.assertEqual(insp["vision_summary"], "Terlihat daftar Hotel Sakura di Tokyo.")
+        self.assertEqual(insp["browser_url"], "https://example.com")
+
+        dry = browser_control_impl("click_text", target="Hotel Sakura", dry_run=True)
+        self.assertEqual(dry["status"], "dry_run")
+        bad = browser_control_impl("fly_away", dry_run=True)
+        self.assertEqual(bad["status"], "error")
+        miss = browser_control_impl("click_text", target="", dry_run=True)
+        self.assertEqual(miss["status"], "error")
+
+        cfg = SafetyConfig(
+            allowed_folders=[PROJECT_ROOT],
+            allowed_scripts_dir=PROJECT_ROOT / "scripts",
+            dry_run=True,
+        )
+        reg = ToolRegistry(cfg)
+        schemas = build_ollama_tools_schema(reg.get_gemini_tools())
+        by_name = {s["function"]["name"]: s["function"] for s in schemas}
+        self.assertIn("inspect_screen", by_name)
+        self.assertIn("read_webpage", by_name)
+        self.assertIn("browser_control", by_name)
+        bc_enum = by_name["browser_control"]["parameters"]["properties"]["action"]["enum"]
+        self.assertIn("scroll_down", bc_enum)
+        self.assertIn("click_text", bc_enum)
+
+    def test_animated_orb_widget_idle_animation_and_sizing(self) -> None:
+        from ui.floating_widget import AnimatedOrbWidget
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = SafetyConfig(
+                allowed_folders=[Path(tmp)],
+                allowed_scripts_dir=PROJECT_ROOT / "scripts",
+                dry_run=True,
+            )
+            reg = ToolRegistry(cfg)
+            client = FakeClient([_text_response("Siap!")])
+            agent = MozzaAgent(reg, client=client, api_key="dummy-key", log_file=Path(tmp) / "automation.log")
+            bridge = WorkerBridge(agent)
+            settings = load_settings(dry_run=True)
+            settings.enable_tts_feedback = False
+            settings.enable_wake_word = False
+
+            widget = FloatingVoiceWidget(settings=settings, bridge=bridge, log_path=Path(tmp) / "automation.log")
+            self.assertIsInstance(widget.orb_label, AnimatedOrbWidget)
+            self.assertEqual(widget.size().width(), 56)
+            self.assertEqual(widget.size().height(), 56)
+            self.assertEqual(widget._root_layout.getContentsMargins(), (0, 0, 0, 0))
+            self.assertTrue(widget._anim_timer.isActive())
+
+            # Pastikan render paintEvent berjalan tanpa error di IDLE, LISTENING, THINKING, EXECUTING, CONFIRMING
+            for st in (
+                WidgetState.IDLE,
+                WidgetState.LISTENING,
+                WidgetState.THINKING,
+                WidgetState.EXECUTING,
+                WidgetState.CONFIRMING,
+            ):
+                widget.set_visual_state(st, "Tes")
+                widget._on_anim_tick()
+                widget.grab()
+
+            widget.listener.stop_wake_word_listener()
+            widget.listener.stop_hotkey_listener()
+            widget.tts.stop()
+            widget.close()
+            self.assertFalse(widget._anim_timer.isActive())
+
 
 if __name__ == "__main__":
     unittest.main()

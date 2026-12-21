@@ -20,6 +20,18 @@ PARAM_ENUMS: dict[tuple[str, str], list[str]] = {
     ],
     ("power_action", "action"): ["lock", "sleep", "restart", "shutdown"],
     ("play_music_track", "platform_name"): ["youtube", "spotify"],
+    ("browser_control", "action"): [
+        "scroll_down",
+        "scroll_up",
+        "back",
+        "forward",
+        "new_tab",
+        "close_tab",
+        "refresh",
+        "click_text",
+        "type_text",
+        "press_key",
+    ],
 }
 
 _THINK_MODELS = ("qwen3", "deepseek-r1", "qwq")

@@ -7,6 +7,11 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from core.safety import SafetyConfig, SecurityError, confirm_action
+from tools.browser_vision import (
+    browser_control_impl,
+    inspect_screen_impl,
+    read_webpage_impl,
+)
 from tools.custom_runner import list_allowed_scripts_impl, run_python_script_impl
 from tools.file_organizer import (
     list_folder_contents_impl,
@@ -220,13 +225,13 @@ class ToolRegistry:
             return open_file_impl(file_path=file_path, config=config, dry_run=config.dry_run)
 
         def search_web(query: str) -> dict[str, Any]:
-            """Cari informasi atau produk di Google melalui browser default.
+            """Cari informasi atau produk di Google melalui browser default sekaligus mengembalikan hasil organik teratas & URL.
 
             Args:
                 query: Kata kunci atau pertanyaan yang ingin dicari di Google.
 
             Returns:
-                Dictionary status dan URL pencarian.
+                Dictionary status, URL pencarian Google, dan daftar hasil teratas (title, url, snippet).
             """
             return search_web_impl(query=query, dry_run=config.dry_run)
 
@@ -240,6 +245,47 @@ class ToolRegistry:
                 Dictionary status pembukaan URL.
             """
             return open_url_impl(url=url, dry_run=config.dry_run)
+
+        def inspect_screen(
+            question: str = "Jelaskan apa yang sedang tampil di layar dan browser saat ini",
+        ) -> dict[str, Any]:
+            """Lihat dan analisis isi layar serta browser aktif menggunakan Windows UI Automation dan screenshot vision.
+
+            Args:
+                question: Hal spesifik yang ingin dicek atau dibaca dari layar/browser saat ini.
+
+            Returns:
+                Dictionary berisi judul jendela aktif, URL browser, ringkasan visual, dan elemen terlihat.
+            """
+            return inspect_screen_impl(question=question, dry_run=config.dry_run)
+
+        def read_webpage(url: str = "") -> dict[str, Any]:
+            """Baca teks utama dan daftar tautan dari URL website atau dari tab browser yang sedang aktif.
+
+            Args:
+                url: Alamat URL yang ingin dibaca. Kosongkan (atau isi 'current') untuk membaca tab browser aktif.
+
+            Returns:
+                Dictionary judul halaman, isi teks ringkas, dan daftar tautan organik.
+            """
+            return read_webpage_impl(url=url, dry_run=config.dry_run)
+
+        def browser_control(
+            action: str,
+            target: str = "",
+            text: str = "",
+        ) -> dict[str, Any]:
+            """Kontrol browser atau jendela aktif (scroll, back/forward, tab baru/tutup, refresh, klik teks, ketik, tekan tombol).
+
+            Args:
+                action: Salah satu dari 'scroll_down', 'scroll_up', 'back', 'forward', 'new_tab', 'close_tab', 'refresh', 'click_text', 'type_text', 'press_key'.
+                target: Teks tombol/link untuk click_text, nama kolom input untuk type_text, atau nama tombol untuk press_key.
+                text: Teks yang ingin diketikkan untuk action='type_text'.
+
+            Returns:
+                Dictionary status aksi kontrol browser.
+            """
+            return browser_control_impl(action=action, target=target, text=text, dry_run=config.dry_run)
 
         def power_action(action: str) -> dict[str, Any]:
             """Jalankan aksi daya sistem seperti lock, sleep, restart, atau shutdown PC.
@@ -288,6 +334,9 @@ class ToolRegistry:
         self.register_tool(open_file, sensitive=False, toast_label="Membuka file...")
         self.register_tool(search_web, sensitive=False, toast_label="Mencari di web...")
         self.register_tool(open_url, sensitive=False, toast_label="Membuka tautan...")
+        self.register_tool(inspect_screen, sensitive=False, toast_label="Melihat layar & browser...")
+        self.register_tool(read_webpage, sensitive=False, toast_label="Membaca halaman web...")
+        self.register_tool(browser_control, sensitive=False, toast_label="Mengontrol browser...")
         self.register_tool(
             power_action,
             sensitive=True,

@@ -95,12 +95,30 @@ def open_url_impl(url: str, *, dry_run: bool = False) -> dict[str, Any]:
 
 
 def search_web_impl(query: str, *, dry_run: bool = False) -> dict[str, Any]:
-    """Mencari informasi di Google melalui browser default."""
+    """Mencari informasi di Google melalui browser default dan mengembalikan ringkasan hasil organik."""
     clean = query.strip()
     if not clean:
         return {"status": "error", "message": "Kata kunci pencarian tidak boleh kosong."}
     url = f"https://www.google.com/search?q={urllib.parse.quote_plus(clean)}"
-    return open_url_impl(url, dry_run=dry_run)
+    if dry_run:
+        return {"status": "dry_run", "url": url, "query": clean, "message": f"[DRY-RUN] Rencana mencari '{clean}' di {url}."}
+
+    webbrowser.open(url)
+    from tools.browser_vision import web_search_fetch_results
+
+    results = web_search_fetch_results(clean, max_results=5)
+    msg = (
+        f"Membuka pencarian '{clean}' di browser dan menemukan {len(results)} hasil utama."
+        if results
+        else f"Membuka pencarian '{clean}' di browser."
+    )
+    return {
+        "status": "success",
+        "url": url,
+        "query": clean,
+        "results": results,
+        "message": msg,
+    }
 
 
 def open_app_impl(app_name: str, *, dry_run: bool = False) -> dict[str, Any]:
