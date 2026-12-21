@@ -718,6 +718,9 @@ class FloatingVoiceWidget(QWidget):
     def _toggle_tts(self, checked: bool) -> None:
         self.settings.enable_tts_feedback = checked
         self.tts.set_enabled(checked)
+        save_env_value("ENABLE_TTS_FEEDBACK", "true" if checked else "false")
+        if checked:
+            self.tts.speak("Suara mozza1 aktif.")
 
     def _brain_presets_with_custom(self) -> list[tuple[str, str, str, str]]:
         items = list(self.BRAIN_PRESETS)

@@ -636,6 +636,66 @@ class TestGeminiSpeedAndQwenParity(unittest.TestCase):
             self.assertEqual(res["match_count"], 1)
             self.assertEqual(res["matches"][0]["name"], "Nota_12rb_Toko.xlsx")
 
+    def test_tts_clean_text_lazy_enable_and_windows_ps_pipe(self) -> None:
+        import base64
+        import io
+        import time
+
+        from voice.feedback import TtsSpeaker, _WindowsPowerShellTts, clean_speech_text
+
+        self.assertEqual(
+            clean_speech_text("[open_app] Membuka **Chrome** di https://google.com C:\\Users\\A\\doc.txt"),
+            "Membuka Chrome di",
+        )
+
+        spoken: list[str] = []
+        tts = TtsSpeaker(enabled=False, speak_fn=lambda txt: (spoken.append(txt), True)[1])
+        tts.speak("Tidak boleh bunyi")
+        time.sleep(0.05)
+        self.assertEqual(spoken, [])
+
+        tts.set_enabled(True)
+        tts.speak("[open_app] Halo **Bos**!")
+        for _ in range(50):
+            if spoken:
+                break
+            time.sleep(0.02)
+        tts.stop()
+        self.assertEqual(spoken, ["Halo Bos !"])
+
+        class FakeStdin(io.StringIO):
+            def __init__(self) -> None:
+                super().__init__()
+                self.flushed = False
+                self.was_closed = False
+
+            def flush(self) -> None:
+                self.flushed = True
+
+            def close(self) -> None:
+                self.was_closed = True
+
+        class FakeProc:
+            def __init__(self) -> None:
+                self.stdin = FakeStdin()
+                self.terminated = False
+
+            def poll(self) -> int | None:
+                return 0 if self.terminated else None
+
+            def terminate(self) -> None:
+                self.terminated = True
+
+        fake_proc = FakeProc()
+        win_tts = _WindowsPowerShellTts(popen_fn=lambda *a, **kw: fake_proc)
+        self.assertTrue(win_tts.speak("Halo dari Windows!"))
+        raw_line = fake_proc.stdin.getvalue().strip()
+        self.assertEqual(base64.b64decode(raw_line).decode("utf-8"), "Halo dari Windows!")
+        self.assertTrue(fake_proc.stdin.flushed)
+        win_tts.close()
+        self.assertTrue(fake_proc.stdin.was_closed)
+        self.assertTrue(fake_proc.terminated)
+
 
 if __name__ == "__main__":
     unittest.main()
