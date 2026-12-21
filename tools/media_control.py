@@ -11,12 +11,15 @@ import urllib.request
 import webbrowser
 from typing import Any
 
-_YT_VIDEO_RENDERER_RE = re.compile(r'"videoRenderer"\s*:\s*\{\s*"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"')
+_YT_VIDEO_RENDERER_RE = re.compile(
+    r'"videoRenderer".{0,500}?"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"',
+    re.DOTALL,
+)
 _YT_VIDEO_ID_RE = re.compile(r'"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"')
 _YT_TITLE_RE = re.compile(r'"title"\s*:\s*\{\s*"runs"\s*:\s*\[\s*\{\s*"text"\s*:\s*"([^"]{2,120})"')
 
 
-def _resolve_youtube_watch_url(search_url: str, timeout: float = 4.0) -> tuple[str | None, str | None]:
+def _resolve_youtube_watch_url(search_url: str, timeout: float = 6.0) -> tuple[str | None, str | None]:
     """Mengambil videoId organik teratas & judul dari hasil pencarian YouTube agar langsung autoplay."""
     try:
         req = urllib.request.Request(
@@ -27,10 +30,11 @@ def _resolve_youtube_watch_url(search_url: str, timeout: float = 4.0) -> tuple[s
                     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
                 ),
                 "Accept-Language": "id-ID,id;q=0.9,en;q=0.8",
+                "Cookie": "CONSENT=YES+cb; SOCS=CAI",
             },
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            html = resp.read(614_400).decode("utf-8", errors="ignore")
+            html = resp.read(2_500_000).decode("utf-8", errors="ignore")
         match = _YT_VIDEO_RENDERER_RE.search(html) or _YT_VIDEO_ID_RE.search(html)
         if not match:
             return (None, None)

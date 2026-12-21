@@ -4,24 +4,58 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Callable
+
+try:
+    import edge_tts  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    edge_tts = None
 
 try:
     import pyttsx3  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover
     pyttsx3 = None
 
+DEFAULT_TTS_VOICE = "id-ID-GadisNeural"
 _BRACKET_PREFIX_RE = re.compile(r"^\[[^\]]+\]\s*")
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _WIN_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s,;]+")
 _MD_RE = re.compile(r"[*_`#>~]+")
+
+_PS_PLAY_MP3 = r"""
+Add-Type -AssemblyName PresentationCore
+$p = New-Object System.Windows.Media.MediaPlayer
+$p.Volume = 1.0
+$p.Open([Uri]::new($env:MOZZA_TTS_FILE))
+$sw = [Diagnostics.Stopwatch]::StartNew()
+while (-not $p.NaturalDuration.HasTimeSpan -and $sw.ElapsedMilliseconds -lt 4000) { Start-Sleep -Milliseconds 50 }
+if (-not $p.NaturalDuration.HasTimeSpan) { $p.Close(); exit 1 }
+$durMs = [Math]::Min([int]$p.NaturalDuration.TimeSpan.TotalMilliseconds + 250, 22000)
+$p.Play()
+Start-Sleep -Milliseconds $durMs
+$p.Stop()
+$p.Close()
+""".strip()
+
+
+def _resolve_python_cli() -> str:
+    exe = Path(sys.executable)
+    if sys.platform == "win32" and exe.name.lower() == "pythonw.exe":
+        py_cli = exe.with_name("python.exe")
+        if py_cli.exists():
+            return str(py_cli)
+    return str(exe)
 
 _PS_TTS_LOOP = r"""
 $ErrorActionPreference = 'Stop'
@@ -260,18 +294,26 @@ STATE_VISUALS: dict[WidgetState, StateVisualSpec] = {
 
 
 class TtsSpeaker:
-    """Pemutar TTS ringan di background thread terisolasi agar tidak memblokir atau bisu di Windows."""
+    """Pemutar TTS suara cewek natural (edge-tts id-ID-GadisNeural) terisolasi dengan fallback offline."""
 
     def __init__(
         self,
         enabled: bool = True,
         *,
+        voice: str = DEFAULT_TTS_VOICE,
         speak_fn: Callable[[str], bool] | None = None,
+        popen_fn: Callable[..., subprocess.Popen[bytes]] | None = None,
     ) -> None:
         self.enabled = enabled
+        self.voice = (voice or DEFAULT_TTS_VOICE).strip() or DEFAULT_TTS_VOICE
         self._speak_fn = speak_fn
+        self._popen_fn = popen_fn or subprocess.Popen
+        self._custom_popen = popen_fn is not None
         self.last_error: str | None = None
         self._queue: queue.Queue[str | None] = queue.Queue()
+        self._stop_event = threading.Event()
+        self._proc_lock = threading.Lock()
+        self._active_proc: subprocess.Popen[bytes] | None = None
         self._worker: threading.Thread | None = None
         self._win_tts: _WindowsPowerShellTts | None = (
             _WindowsPowerShellTts() if (speak_fn is None and sys.platform == "win32") else None
@@ -283,6 +325,8 @@ class TtsSpeaker:
     def _has_backend(self) -> bool:
         return (
             self._speak_fn is not None
+            or self._custom_popen
+            or edge_tts is not None
             or sys.platform == "win32"
             or pyttsx3 is not None
         )
@@ -293,14 +337,126 @@ class TtsSpeaker:
                 return
             if self._worker is not None and self._worker.is_alive():
                 return
+            self._stop_event.clear()
             self._worker = threading.Thread(target=self._run_loop, daemon=True)
             self._worker.start()
 
+    def _terminate_active_proc(self) -> None:
+        with self._proc_lock:
+            proc = self._active_proc
+            self._active_proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def _run_managed_process(
+        self,
+        cmd: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        timeout: float = 15.0,
+    ) -> int:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            proc = self._popen_fn(
+                cmd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creationflags,
+            )
+            with self._proc_lock:
+                if self._stop_event.is_set():
+                    proc.kill()
+                    return -1
+                self._active_proc = proc
+            return int(proc.wait(timeout=timeout))
+        except Exception as exc:
+            self.last_error = str(exc)
+            if proc is not None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            return -1
+        finally:
+            with self._proc_lock:
+                if self._active_proc is proc:
+                    self._active_proc = None
+
+    def _play_mp3_file(self, mp3_path: str) -> bool:
+        """Memutar file MP3 di subprocess tersembunyi tanpa mengganggu thread GUI PyQt6."""
+        if sys.platform == "win32":
+            env = {**os.environ, "MOZZA_TTS_FILE": mp3_path}
+            rc = self._run_managed_process(
+                ["powershell", "-STA", "-NoProfile", "-NonInteractive", "-Command", _PS_PLAY_MP3],
+                env=env,
+                timeout=25.0,
+            )
+            return rc == 0
+
+        for player in ("ffplay", "mpg123", "afplay"):
+            found = shutil.which(player)
+            if found:
+                cmd = (
+                    [found, "-nodisp", "-autoexit", "-loglevel", "quiet", mp3_path]
+                    if player == "ffplay"
+                    else [found, mp3_path]
+                )
+                return self._run_managed_process(cmd, timeout=25.0) == 0
+        return False
+
+    def _speak_edge_neural(self, text: str) -> bool:
+        """Menghasilkan dan memutar suara cewek natural (id-ID-GadisNeural) via subprocess edge_tts."""
+        if edge_tts is None and not self._custom_popen:
+            return False
+        tmp_path = ""
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix="mozza_tts_", suffix=".mp3")
+            os.close(fd)
+            rc = self._run_managed_process(
+                [
+                    _resolve_python_cli(),
+                    "-m",
+                    "edge_tts",
+                    "--voice",
+                    self.voice,
+                    "--rate=+5%",
+                    "--text",
+                    text,
+                    "--write-media",
+                    tmp_path,
+                ],
+                timeout=12.0,
+            )
+            if rc != 0 or self._stop_event.is_set():
+                return False
+            if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) <= 0:
+                return False
+            return self._play_mp3_file(tmp_path)
+        except Exception as exc:
+            self.last_error = str(exc)
+            return False
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
     def _run_loop(self) -> None:
         try:
-            while True:
+            while not self._stop_event.is_set():
                 text = self._queue.get()
-                if text is None:
+                if text is None or self._stop_event.is_set():
                     break
                 if not self.enabled:
                     continue
@@ -308,13 +464,16 @@ class TtsSpeaker:
                     ok = False
                     if self._speak_fn is not None:
                         ok = bool(self._speak_fn(text))
-                    elif sys.platform == "win32" and self._win_tts is not None:
-                        ok = self._win_tts.speak(text)
-                        if not ok:
-                            self.last_error = self._win_tts.last_error
-                            ok = _speak_pyttsx3_once(text)
                     else:
-                        ok = _speak_pyttsx3_once(text)
+                        ok = self._speak_edge_neural(text)
+                        if not ok and not self._stop_event.is_set() and self.enabled:
+                            if sys.platform == "win32" and self._win_tts is not None:
+                                ok = self._win_tts.speak(text)
+                                if not ok:
+                                    self.last_error = self._win_tts.last_error
+                                    ok = _speak_pyttsx3_once(text)
+                            else:
+                                ok = _speak_pyttsx3_once(text)
                     if ok:
                         self.last_error = None
                 except Exception as exc:
@@ -324,7 +483,7 @@ class TtsSpeaker:
                 self._win_tts.close()
 
     def speak(self, text: str) -> None:
-        """Membersihkan teks dan memasukkannya ke antrean TTS (mengganti antrean lama yang basi)."""
+        """Membersihkan teks dan memasukkannya ke antrean TTS (memotong suara lama yang basi)."""
         if not self.enabled:
             return
         clean = clean_speech_text(text)
@@ -334,7 +493,6 @@ class TtsSpeaker:
         if self._worker is None:
             return
 
-        # Buang teks lama yang masih menumpuk agar respon terbaru langsung terdengar
         saw_sentinel = False
         while True:
             try:
@@ -346,15 +504,20 @@ class TtsSpeaker:
         if saw_sentinel:
             self._queue.put(None)
             return
+        self._terminate_active_proc()
         self._queue.put(clean)
 
     def set_enabled(self, enabled: bool) -> None:
         self.enabled = enabled
         if enabled:
             self._ensure_worker_started()
+        else:
+            self._terminate_active_proc()
 
     def stop(self) -> None:
         self.enabled = False
+        self._stop_event.set()
+        self._terminate_active_proc()
         if self._worker is not None:
             self._queue.put(None)
         if self._win_tts is not None:

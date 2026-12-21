@@ -429,7 +429,10 @@ class TestGeminiSpeedAndQwenParity(unittest.TestCase):
             # Gemini: play_music_track sukses -> cukup 1 LLM call
             g_client = FakeClient([_fc_response("play_music_track", {"query": "Nadin Amizah", "platform_name": "youtube"})])
             g_agent = MozzaAgent(reg, client=g_client, log_file=Path(tmp) / "g.log")
-            with patch("tools.media_control.webbrowser.open", return_value=True):
+            with (
+                patch("tools.media_control._resolve_youtube_watch_url", return_value=("https://www.youtube.com/watch?v=test123&autoplay=1", "Nadin Amizah - Bertaut")),
+                patch("tools.media_control.webbrowser.open", return_value=True),
+            ):
                 g_res = g_agent.run_turn("Putar lagu Nadin Amizah")
             self.assertEqual(len(g_client.models.calls), 1)
             self.assertIn("Nadin Amizah", g_res.reply)
@@ -458,7 +461,10 @@ class TestGeminiSpeedAndQwenParity(unittest.TestCase):
                 ollama_client=fake_ollama,
                 log_file=Path(tmp) / "o.log",
             )
-            with patch("tools.media_control.webbrowser.open", return_value=True):
+            with (
+                patch("tools.media_control._resolve_youtube_watch_url", return_value=("https://www.youtube.com/watch?v=test456&autoplay=1", "Tulus - Hati-Hati di Jalan")),
+                patch("tools.media_control.webbrowser.open", return_value=True),
+            ):
                 o_res = o_agent.run_turn("Putar lagu Tulus")
             self.assertEqual(len(o_calls), 1)
             self.assertIn("Tulus", o_res.reply)
@@ -702,9 +708,11 @@ class TestGeminiSpeedAndQwenParity(unittest.TestCase):
 
         from tools.media_control import _resolve_youtube_watch_url
 
+        # Uji HTML besar (>750 KB seperti halaman YouTube asli) + field lain sebelum videoId
         fake_html = (
-            '{"adSlotRenderer":{"videoId":"ADVIDEO1111"}}'
-            '{"videoRenderer":{"videoId":"dQw4w9WgXcQ","title":{"runs":[{"text":"Tulus - Hati-Hati di Jalan"}]}}}'
+            (" " * 750_000)
+            + '{"adSlotRenderer":{"videoId":"ADVIDEO1111"}}'
+            + '{"videoRenderer":{"trackingParams":"ABC","videoId":"dQw4w9WgXcQ","title":{"runs":[{"text":"Tulus - Hati-Hati di Jalan"}]}}}'
         ).encode("utf-8")
 
         class FakeResp(io.BytesIO):
@@ -730,6 +738,44 @@ class TestGeminiSpeedAndQwenParity(unittest.TestCase):
         self.assertEqual(res["url"], "https://www.youtube.com/watch?v=dQw4w9WgXcQ&autoplay=1")
         self.assertEqual(opened_urls, ["https://www.youtube.com/watch?v=dQw4w9WgXcQ&autoplay=1"])
         self.assertIn("Tulus - Hati-Hati di Jalan", res["message"])
+
+    def test_edge_tts_female_voice_subprocess(self) -> None:
+        from unittest.mock import patch
+
+        from voice.feedback import DEFAULT_TTS_VOICE, TtsSpeaker
+
+        self.assertEqual(DEFAULT_TTS_VOICE, "id-ID-GadisNeural")
+        cmds: list[list[str]] = []
+
+        class FakeEdgeProc:
+            def __init__(self, cmd: list[str]) -> None:
+                cmds.append(cmd)
+                if "--write-media" in cmd:
+                    out_path = cmd[cmd.index("--write-media") + 1]
+                    Path(out_path).write_bytes(b"ID3fake-mp3-data")
+
+            def poll(self) -> int:
+                return 0
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+            def terminate(self) -> None:
+                pass
+
+            def kill(self) -> None:
+                pass
+
+        tts = TtsSpeaker(enabled=False, popen_fn=lambda cmd, **kw: FakeEdgeProc(cmd))
+        with patch.object(tts, "_play_mp3_file", return_value=True) as mock_play:
+            ok = tts._speak_edge_neural("Halo Bos, lagunya sudah diputar.")
+        tts.stop()
+
+        self.assertTrue(ok)
+        self.assertEqual(len(cmds), 1)
+        self.assertIn("edge_tts", cmds[0])
+        self.assertIn("id-ID-GadisNeural", cmds[0])
+        mock_play.assert_called_once()
 
     def test_browser_vision_html_ddg_inspect_and_control(self) -> None:
         from core.ollama_brain import build_ollama_tools_schema
