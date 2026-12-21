@@ -169,7 +169,9 @@ class ToolRegistry:
             )
 
         def play_music_track(query: str, platform_name: str = "youtube") -> dict[str, Any]:
-            """Putar lagu atau musik berdasarkan judul/artis di YouTube atau Spotify.
+            """KHUSUS memutar lagu atau musik berdasarkan judul/artis di YouTube atau Spotify.
+
+            JANGAN dipakai untuk mencari barang, mobil, hotel, berita, atau info umum (gunakan `search_web`).
 
             Args:
                 query: Judul lagu atau nama penyanyi.

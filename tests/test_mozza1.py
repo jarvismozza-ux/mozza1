@@ -990,6 +990,53 @@ class TestGeminiSpeedAndQwenParity(unittest.TestCase):
         self.assertEqual(media_res["status"], "success")
         self.assertIn("lagu", media_res["message"].lower())
 
+    def test_non_music_search_rerouted_from_play_music_track_to_search_web(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = SafetyConfig(
+                allowed_folders=[Path(tmp)],
+                allowed_scripts_dir=PROJECT_ROOT / "scripts",
+                dry_run=True,
+            )
+            reg = ToolRegistry(cfg)
+
+            # Qwen salah panggil play_music_track untuk "cari mobil bekas" -> otomatis dibelokkan ke search_web
+            o_responses = iter(
+                [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {"function": {"name": "play_music_track", "arguments": {"query": "mobil bekas"}}}
+                            ],
+                        }
+                    },
+                    {"message": {"role": "assistant", "content": "Sip, sudah kucarikan mobil bekas di Google."}},
+                ]
+            )
+            o_agent = MozzaAgent(
+                reg,
+                api_key="",
+                brain_provider="ollama",
+                ollama_client=lambda *a, **kw: next(o_responses),
+                log_file=Path(tmp) / "o.log",
+            )
+            o_res = o_agent.run_turn("cari mobil bekas")
+            self.assertEqual([c.name for c in o_res.tool_calls], ["search_web"])
+            self.assertEqual(o_res.tool_calls[0].args, {"query": "mobil bekas"})
+
+            # Gemini salah panggil play_music_track untuk "cari mobil bekas" -> otomatis dibelokkan ke search_web
+            g_client = FakeClient(
+                [
+                    _fc_response("play_music_track", {"query": "mobil bekas"}),
+                    _text_response("Sip, ini hasil pencarian mobil bekas."),
+                ]
+            )
+            g_agent = MozzaAgent(reg, client=g_client, log_file=Path(tmp) / "g.log")
+            g_res = g_agent.run_turn("cari mobil bekas")
+            self.assertEqual([c.name for c in g_res.tool_calls], ["search_web"])
+            self.assertEqual(g_res.tool_calls[0].args, {"query": "mobil bekas"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -41,13 +41,38 @@ DIRECT_ACTION_TOOLS = frozenset(
     }
 )
 
+_MUSIC_INTENT_KEYWORDS: tuple[str, ...] = (
+    "putar",
+    "putarin",
+    "puter",
+    "puterin",
+    "play",
+    "lagu",
+    "musik",
+    "music",
+    "song",
+    "youtube",
+    "yt",
+    "spotify",
+    "dengerin",
+    "dengar",
+    "nyetel",
+    "setel",
+    "stel",
+    "video",
+    "nyanyi",
+    "album",
+    "playlist",
+    "band",
+    "penyanyi",
+)
+
 SYSTEM_INSTRUCTION = """Kamu adalah mozza1, asisten kontrol PC pribadi yang cepat, santai, dan cerdas.
 Kamu TERHUBUNG langsung ke PC pengguna melalui tool Python yang aktif.
 JANGAN pernah mengatakan bahwa kamu tidak bisa mengakses PC, melihat layar/browser, membuka aplikasi, membuka file, atau membuka browser — selalu panggil tool yang tersedia!
 
 Panduan pemilihan tool:
-- Putar lagu/musik (otomatis putar video YouTube teratas dengan autoplay) -> `play_music_track`
-- Volume/pause/skip lagu -> `control_media`
+- Cari informasi, produk, mobil, hotel, harga, berita, atau apapun di internet -> `search_web` (atau `open_url` jika diberi alamat web)
 - Lihat apa yang sedang tampil di layar atau browser -> `inspect_screen`
 - Baca teks & tautan dari URL atau tab browser aktif -> `read_webpage`
 - Kontrol browser/layar aktif (scroll, back/forward, tab baru/tutup, refresh, klik teks/link, ketik di pencarian, tekan tombol) -> `browser_control`
@@ -55,7 +80,8 @@ Panduan pemilihan tool:
 - Tutup aplikasi desktop -> `close_app`
 - Buka file lokal (Word/Excel/PDF/gambar di folder allowlist) -> `open_file`
 - Cari file di PC berdasarkan nama/kata kunci -> `search_files`
-- Cari di web (sekaligus mendapat daftar hasil teratas & URL) / buka URL -> `search_web` atau `open_url`
+- Putar lagu/musik (HANYA jika pengguna secara eksplisit minta putar/setel lagu, musik, YouTube, atau Spotify — JANGAN pernah dipakai untuk pencarian umum!) -> `play_music_track`
+- Volume/pause/skip lagu -> `control_media`
 - Cek CPU/RAM/disk -> `get_system_status`
 - Lihat isi folder -> `list_folder_contents`
 - Rapikan file folder -> `organize_folder_by_extension`
@@ -74,7 +100,10 @@ OLLAMA_SYSTEM_ADDON = """
 
 ATURAN WAJIB UNTUK MODE LOKAL:
 Kamu WAJIB memanggil tool untuk setiap permintaan aksi atau informasi PC — jangan menjawab dengan alasan seperti "saya hanya AI teks" atau "tidak bisa melihat browser/membuka aplikasi".
+PENTING: Untuk permintaan "cari ..." (seperti cari mobil bekas, cari hotel, cari harga, cari info), WAJIB panggil `search_web` — JANGAN panggil `play_music_track` kecuali pengguna minta putar lagu/musik!
 Contoh:
+- "cari mobil bekas" -> panggil `search_web(query="mobil bekas")`
+- "cari hotel rekomendasi di semarang" -> panggil `search_web(query="hotel rekomendasi di semarang")`
 - "buka chrome" -> panggil `open_app(app_name="chrome")`
 - "tutup notepad" -> panggil `close_app(app_name="notepad")`
 - "lihat layar / apa yang ada di browser" -> panggil `inspect_screen(question="apa yang ada di browser")`
@@ -224,6 +253,25 @@ class MozzaAgent:
         self.history.clear()
         self.ollama_history.clear()
         self.logger.info("SESSION_RESET")
+
+    def _guard_music_misroute(
+        self,
+        user_text: str,
+        tool_name: str,
+        tool_args: dict[str, Any],
+    ) -> tuple[str, dict[str, Any]]:
+        """Mencegah model salah memanggil play_music_track untuk pencarian umum (misal 'cari mobil bekas')."""
+        if tool_name != "play_music_track" or not user_text.strip():
+            return (tool_name, tool_args)
+        low = user_text.lower()
+        if any(kw in low for kw in _MUSIC_INTENT_KEYWORDS):
+            return (tool_name, tool_args)
+        query = str(tool_args.get("query") or user_text).strip()
+        self.logger.info(
+            "TOOL_GUARD_REROUTE | from=play_music_track | to=search_web | query=%s",
+            _safe_json(query),
+        )
+        return ("search_web", {"query": query})
 
     @staticmethod
     def _build_direct_action_reply(executed_calls: list[ToolCallRecord]) -> str | None:
@@ -493,14 +541,15 @@ class MozzaAgent:
             round_records: list[ToolCallRecord] = []
             for tc in tool_calls:
                 fn = tc.get("function") or {}
-                tool_name = str(fn.get("name") or "")
+                orig_tool_name = str(fn.get("name") or "")
                 raw_args = fn.get("arguments")
                 if isinstance(raw_args, str):
                     try:
                         raw_args = json.loads(raw_args)
                     except json.JSONDecodeError:
                         raw_args = {}
-                tool_args = dict(raw_args) if isinstance(raw_args, dict) else {}
+                raw_tool_args = dict(raw_args) if isinstance(raw_args, dict) else {}
+                tool_name, tool_args = self._guard_music_misroute(user_text, orig_tool_name, raw_tool_args)
 
                 meta = self.registry.get_tool(tool_name)
                 if on_status:
@@ -537,7 +586,7 @@ class MozzaAgent:
                     self.ollama_history.append(
                         {
                             "role": "tool",
-                            "tool_name": tool_name,
+                            "tool_name": orig_tool_name,
                             "content": _safe_json(result),
                         }
                     )
@@ -680,11 +729,23 @@ class MozzaAgent:
 
             response_parts: list[types.Part] = []
             round_records: list[ToolCallRecord] = []
+            user_text_for_guard = (
+                ""
+                if has_audio
+                else " ".join(
+                    str(getattr(p, "text", "") or "").strip()
+                    for p in user_parts
+                    if getattr(p, "text", None)
+                ).strip()
+            )
             for call in function_calls:
-                tool_name = str(getattr(call, "name", "") or "")
+                orig_call_name = str(getattr(call, "name", "") or "")
                 raw_args = getattr(call, "args", None)
-                tool_args = dict(raw_args) if isinstance(raw_args, dict) else {}
+                raw_tool_args = dict(raw_args) if isinstance(raw_args, dict) else {}
                 call_id = getattr(call, "id", None)
+                tool_name, tool_args = self._guard_music_misroute(
+                    user_text_for_guard, orig_call_name, raw_tool_args
+                )
 
                 meta = self.registry.get_tool(tool_name)
                 if on_status:
@@ -713,7 +774,7 @@ class MozzaAgent:
                         _safe_json(result),
                     )
 
-                part_kwargs: dict[str, Any] = {"name": tool_name, "response": result}
+                part_kwargs: dict[str, Any] = {"name": orig_call_name, "response": result}
                 if isinstance(call_id, str) and call_id:
                     part_kwargs["id"] = call_id
                 response_parts.append(types.Part.from_function_response(**part_kwargs))
